@@ -10,12 +10,12 @@
 
 ## 📖 Описание
 
-Описание не добавлено.
+Локальное десктопное приложение для публикации проектов на GitHub, подготовки README и управления процессом публикации через интерфейс PyWebView.
 
 
 ## 🛠 Стек технологий
 
-Не указан
+Python, FastAPI, Uvicorn, PyWebView, Git, GitHub API
 
 ## 🔒 Видимость
 
@@ -25,7 +25,7 @@
 
 ```bash
 # Клонируйте репозиторий
-git clone https://github.com/USERNAME/PortfolioForge.git
+git clone https://github.com/qwexhausted21/PortfolioForge.git
 cd PortfolioForge
 
 # Создайте виртуальное окружение
@@ -45,8 +45,7 @@ pip install -r requirements.txt
 ## 🚀 Быстрый старт
 
 ```bash
-# Запуск зависит от типа проекта
-python app.py  # или ваш entry point
+python app.py
 ```
 
 ## 🤝 Вклад
@@ -60,3 +59,7 @@ Pull request'ы приветствуются! Перед большими изм
 
 ---
 *README сгенерирован автоматически с помощью PortfolioForge*
+
+## Статус проекта
+
+Активный продукт. Приоритет: документация, безопасная публикация, релизы и проверка состава репозитория.
