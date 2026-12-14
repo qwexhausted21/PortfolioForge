@@ -1,0 +1,3 @@
+a9f400cb88e7a69cb943b37af3bff0481953480237b4ed0d922b7a9fc1ee5645  PortfolioForge-v0.6.0-beta-linux-x86_64.run
+36b2cdb68196bf49e62209610648b293acfec909f4f6d3cf957bea88afdcdc31  PortfolioForge-v0.6.0-beta-windows-x64-setup.exe
+d8584bc3a51821b957103297dd1de5c2db0b5c65969556c28801f3dae2282ff1  PortfolioForge-v0.6.0-beta-source.zip
