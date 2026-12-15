@@ -1077,7 +1077,8 @@
       } catch {
         accountReady=false;changed=true;
       }
-      message(action==="add"&&$("tokenModal").open?"tokenResult":"accountListResult",error.message,"error");
+      message("accountListResult",error.message,"error");
+      if(action==="add"&&$("tokenModal").open) message("tokenResult",error.message,"error");
     } finally {
       if(changed)clearAccountContext();
       accountChanging=false;tokenSaving=false;renderAccountList();syncControls();

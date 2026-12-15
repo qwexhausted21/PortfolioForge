@@ -1081,6 +1081,16 @@ class GitHubManager:
                 if missing and response.status == 404:
                     return None
                 if response.status not in ((200, 201) if method == "PUT" else (200,)):
+                    if method == "GET" and path == "/user":
+                        reasons = {
+                            401: "GitHub отклонил токен (401). Проверьте срок действия и не отозван ли токен.",
+                            403: "GitHub запретил доступ (403). Проверьте ограничения аккаунта и лимит запросов.",
+                            429: "Превышен лимит запросов GitHub (429). Повторите позже.",
+                        }
+                        if response.status in reasons:
+                            raise RepositorySettingsError(reasons[response.status], response.status)
+                        if 500 <= response.status < 600:
+                            raise RepositorySettingsError("GitHub временно недоступен. Повторите позже.", 502)
                     status = response.status if response.status in (401, 403, 404, 409, 422) else 502
                     raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", status)
                 raw = response.read(2 * 1024 * 1024 + 1)
@@ -1094,7 +1104,11 @@ class GitHubManager:
                 response.close()
         except RepositorySettingsError:
             raise
-        except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        except OSError:
+            if method == "GET" and path == "/user":
+                raise RepositorySettingsError("Не удалось подключиться к api.github.com. Проверьте сеть и настройки прокси.", 502) from None
+            raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", 502) from None
+        except (ValueError, UnicodeError, http.client.HTTPException):
             raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", 502) from None
         finally:
             connection.close()

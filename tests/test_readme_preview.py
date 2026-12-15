@@ -2064,3 +2064,19 @@ def test_dashboard_language_filter_and_wizard_reload(preview_page, ws_routes):
     ws_routes[-1].send(json.dumps(publication_frame(6, "failed")))
     playwright.expect(page.locator("#wizardResultState")).to_have_text("Publication failed")
     assert not any(url.endswith("/publish") for url in requests)
+
+
+def test_account_add_failure_clears_pending_status(preview_page):
+    page, _ = preview_page
+    page.route(f"{ORIGIN}/accounts/add", lambda route: route.fulfill(
+        status=401, json={"error": "GitHub отклонил токен (401). Проверьте срок действия и не отозван ли токен."}))
+    page.locator("#appSettingsBtn").click()
+    page.locator("#openTokenModalBtn").click()
+    page.locator("#tokenInput").fill("fixture-token")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#saveTokenBtn").click()
+    playwright.expect(page.locator("#tokenResult")).to_contain_text("401")
+    playwright.expect(page.locator("#saveTokenBtn")).to_be_enabled()
+    page.keyboard.press("Escape")
+    playwright.expect(page.locator("#accountListResult")).to_contain_text("401")
+    playwright.expect(page.locator("#openTokenModalBtn")).to_be_enabled()

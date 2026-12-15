@@ -1632,3 +1632,21 @@ def test_managed_git_uses_explicit_account_transport_without_ambient_tokens(tmp_
         env=runner.call_args.kwargs["env"]
         assert "GITHUB_TOKEN" not in env and "GH_TOKEN" not in env
         assert base64.b64decode(env["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: Basic ")).decode()=="x-access-token:"+manager.token
+
+
+@pytest.mark.parametrize("status,expected", [(401, "401"), (403, "403"), (429, "429"),
+                                             (503, "временно"), (None, "api.github.com")])
+def test_account_error_explains_failure(monkeypatch, status, expected):
+    from github_manager import RepositorySettingsError
+    manager = GitHubManager(env_path="/nonexistent/.env", token="dummy_profile_fixture")
+    connection = Mock()
+    monkeypatch.setattr("github_manager.http.client.HTTPSConnection", Mock(return_value=connection))
+    if status is None:
+        connection.request.side_effect = TimeoutError("private diagnostic")
+    else:
+        connection.getresponse.return_value.status = status
+    with pytest.raises(RepositorySettingsError) as error:
+        manager.profile_account()
+    assert expected in str(error.value)
+    assert "private diagnostic" not in str(error.value)
+    connection.close.assert_called_once()

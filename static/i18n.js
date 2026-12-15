@@ -1,6 +1,12 @@
 (() => {
   "use strict";
   const dictionary = {
+  "GitHub отклонил токен (401). Проверьте срок действия и не отозван ли токен.": "GitHub rejected the token (401). Check whether it expired or was revoked.",
+  "GitHub запретил доступ (403). Проверьте ограничения аккаунта и лимит запросов.": "GitHub denied access (403). Check account restrictions and rate limits.",
+  "Превышен лимит запросов GitHub (429). Повторите позже.": "GitHub rate limit exceeded (429). Try again later.",
+  "GitHub временно недоступен. Повторите позже.": "GitHub is temporarily unavailable. Try again later.",
+  "Не удалось подключиться к api.github.com. Проверьте сеть и настройки прокси.": "Could not connect to api.github.com. Check the network and proxy settings.",
+  "Не удалось проверить прежний аккаунт. Проверьте его подключение перед добавлением нового.": "Could not verify the previous account. Check its connection before adding a new one.",
   "С возвращением!": "Good to see you back!",
   "К проверке": "Review project",
   "Параметры": "Settings",

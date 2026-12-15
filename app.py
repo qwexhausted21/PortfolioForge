@@ -1046,6 +1046,34 @@ _token_save_lock = threading.Lock()
 _repos_lock = threading.RLock()
 
 
+def _verify_account_addition(token, state):
+    """Check both identities without modifying the account store."""
+    candidate = GitHubManager(env_path=ENV_PATH, token=token)
+    try:
+        identity = candidate.profile_account()
+    finally:
+        _close_publication_manager(candidate)
+    if state is not None:
+        return identity, None
+
+    legacy = _manager()
+    try:
+        if not legacy.token:
+            return identity, None
+        if not CREDENTIAL.fullmatch(legacy.token):
+            raise AccountError("Прежний токен требует ручной миграции.")
+        try:
+            previous = identity if legacy.token == token else legacy.profile_account()
+        except RepositorySettingsError as exc:
+            raise RepositorySettingsError(
+                "Не удалось проверить прежний аккаунт. Проверьте его подключение перед добавлением нового.",
+                exc.status,
+            ) from None
+        return identity, {"id": previous["id"], "login": previous["login"], "token": legacy.token}
+    finally:
+        _close_publication_manager(legacy)
+
+
 @app.post("/validate-token")
 async def validate_token(request: Request) -> JSONResponse:
     try:
@@ -1057,15 +1085,15 @@ async def validate_token(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False,"message":"Некорректная цель или токен."})
 
     def validate():
-        manager = None
         try:
-            manager = _manager()
-            ok, message = manager.validate_token(token)
-            return JSONResponse({"ok": ok, "message": message})
+            identity, _ = _verify_account_addition(token, account_store.state())
+            return JSONResponse({"ok": True, "message": f"Токен валиден. Пользователь: {identity['login']}"})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)})
+        except (AccountError, OSError, ValueError):
+            return JSONResponse({"ok": False, "message": "Не удалось безопасно изменить аккаунты. Проверьте прежний аккаунт и хранилище."})
         except Exception:
             return JSONResponse({"ok": False, "message": "Не удалось проверить токен."}, status_code=502)
-        finally:
-            _close_publication_manager(manager)
 
     return await run_in_threadpool(validate)
 
@@ -1163,20 +1191,12 @@ async def _change_account(request: Request, action: str):
             state = account_store.state()
             legacy_id = None
             if action == "add":
-                # Migrate legacy account only when its identity is verifiable.
+                identity, previous = _verify_account_addition(value, state)
                 if state is None:
                     state = {"active": None, "accounts": []}
-                    legacy = _manager()
-                    managers.append(legacy)
-                    if legacy.token:
-                        previous = legacy.profile_account()
-                        if not CREDENTIAL.fullmatch(legacy.token):
-                            raise AccountError("Прежний токен требует ручной миграции.")
+                    if previous:
                         legacy_id = previous["id"]
-                        state["accounts"].append({"id": legacy_id, "login": previous["login"], "token": legacy.token})
-                candidate = GitHubManager(env_path=ENV_PATH, token=value)
-                managers.append(candidate)
-                identity = candidate.profile_account()
+                        state["accounts"].append(previous)
                 row = {"id": identity["id"], "login": identity["login"], "token": value}
                 state["accounts"] = [old for old in state["accounts"] if old["id"] != row["id"]] + [row]
                 state["active"] = row["id"]

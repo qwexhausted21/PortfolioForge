@@ -441,7 +441,8 @@ class TestEndpoints:
         with patch("app.GitHubManager") as mock_manager_class:
             mock_manager = Mock()
             mock_manager_class.return_value = mock_manager
-            mock_manager.validate_token.return_value = (True, "Токен валиден. Пользователь: testuser")
+            mock_manager.token = None
+            mock_manager.profile_account.return_value = {"id": 123, "login": "testuser"}
 
             response = client.post("/validate-token", json={"token": "dummy_test"})
             assert response.status_code == 200
@@ -454,9 +455,11 @@ class TestEndpoints:
         with patch("app.GitHubManager") as mock_manager_class:
             mock_manager = Mock()
             mock_manager_class.return_value = mock_manager
-            mock_manager.validate_token.return_value = (False, "Неверный токен")
+            mock_manager.profile_account.side_effect = app_module.RepositorySettingsError("Неверный токен", 401)
 
-            response = client.post("/validate-token", json={"token": "bad"})
+            response = client.post("/validate-token", json={"token": "dummy_invalid_fixture"})
+            mock_manager.profile_account.assert_called_once_with()
+            assert response.json()["message"] == "Неверный токен"
             assert response.status_code == 200
             data = response.json()
             assert data["ok"] is False
@@ -1983,3 +1986,34 @@ def test_repository_browser_api_validates_path_and_is_read_only(client,monkeypat
     assert client.get("/repos/browse",params={"full_name":"org/sample","branch":"feature/x","path":"src/main.py"}).status_code==200
     manager.browse_repository.assert_called_once_with("org/sample","feature/x","src/main.py","files")
     manager.create_and_push_repo.assert_not_called()
+
+
+def test_add_account_reports_legacy_failure_without_replacing_account(client, monkeypatch, tmp_path):
+    store, tokens, _ = _account_fixture(client, monkeypatch, tmp_path)
+    before = client.get("/accounts").json()
+    client.headers[app_module.ACCOUNT_HEADER] = before["generation"]
+    legacy = app_module._manager()
+    legacy.profile_account.side_effect = app_module.RepositorySettingsError("private diagnostic", 401)
+    monkeypatch.setattr(app_module, "_manager", lambda: legacy)
+    checked = client.post("/validate-token", json={"token": tokens["beta"]})
+    assert checked.json()["ok"] is False
+    assert "прежний аккаунт" in checked.json()["message"]
+    response = client.post("/accounts/add", json={"token": tokens["beta"], "confirm": True})
+    assert response.status_code == 401
+    assert "прежний аккаунт" in response.json()["error"]
+    assert "private diagnostic" not in response.text
+    assert store.state() is None
+    assert client.get("/accounts").json()["generation"] == before["generation"]
+
+
+def test_check_then_add_same_legacy_identity_rechecks_without_duplicate_requests(client, monkeypatch, tmp_path):
+    store, tokens, managers = _account_fixture(client, monkeypatch, tmp_path)
+    client.headers[app_module.ACCOUNT_HEADER] = client.get("/accounts").json()["generation"]
+    checked = client.post("/validate-token", json={"token": tokens["alpha"]})
+    assert checked.json()["ok"] is True
+    assert store.state() is None
+    assert sum(m.profile_account.call_count for m in managers) == 1
+    added = client.post("/accounts/add", json={"token": tokens["alpha"], "confirm": True})
+    assert added.status_code == 200
+    assert added.json()["active"] == 101
+    assert sum(m.profile_account.call_count for m in managers) == 2
