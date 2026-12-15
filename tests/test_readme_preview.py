@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ORIGIN = "http://127.0.0.1:8081"
 IMAGE = "https://assets.example.invalid/badge.png"
 PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ9kAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )
 
 
@@ -2035,4 +2035,32 @@ def test_publication_wizard_restored_terminal_result_has_no_success_controls(pre
     playwright.expect(page.locator("#cancelPublishBtn")).to_be_hidden()
     page.locator("#wizardNextBtn").click()
     playwright.expect(page.locator("#dashStepRepo")).to_have_attribute("aria-current", "step")
+    assert not any(url.endswith("/publish") for url in requests)
+
+
+def test_dashboard_shortcuts_and_template_selection(preview_page):
+    page, requests = preview_page
+    page.locator('[data-stack="python"]').click()
+    playwright.expect(page.locator("#templatesStack")).to_have_value("python")
+    page.keyboard.press("Escape")
+    page.locator('[data-shortcut="dashStepScan"]').click()
+    playwright.expect(page.locator("#wizardReviewHeading")).to_be_visible()
+    assert not any(url.endswith("/publish") for url in requests)
+
+
+def test_dashboard_language_filter_and_wizard_reload(preview_page, ws_routes):
+    page, requests = preview_page
+    page.locator("#appSettingsBtn").click()
+    page.locator("#forgeSearch").fill("templates")
+    playwright.expect(page.locator("#templatesBtn")).to_be_hidden()
+    page.locator("#languageSelect").select_option("en")
+    playwright.expect(page.locator("#templatesBtn")).to_be_visible()
+    page.route(f"{ORIGIN}/app/preferences", lambda route: route.fulfill(json={"language": "en"}))
+    page.route(f"{ORIGIN}/publish/status", lambda route: route.fulfill(json=publication_frame(5, "running")))
+    page.reload()
+    page.evaluate("window.portfolioForgeStart('t'.repeat(43))")
+    playwright.expect(page.locator("#wizardRunState")).to_have_text("Preparing project")
+    playwright.expect(page.locator("[data-stack='python']")).to_be_disabled()
+    ws_routes[-1].send(json.dumps(publication_frame(6, "failed")))
+    playwright.expect(page.locator("#wizardResultState")).to_have_text("Publication failed")
     assert not any(url.endswith("/publish") for url in requests)

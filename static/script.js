@@ -169,6 +169,7 @@
     $("createGenerateChangelogBtn").disabled = !ready || localBusy > 0 || releaseCreating || markdownImports.has("createReleaseBody");
     syncGenerator();
     $("templatesBtn").disabled = busy || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
+    for (const tile of document.querySelectorAll("[data-stack]")) tile.disabled = $("templatesBtn").disabled;
     $("mergeBtn").disabled = busy || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
     syncMerge();
     syncTemplates();
@@ -2270,6 +2271,22 @@
     }
   }
 
+  for (const tile of document.querySelectorAll("[data-stack]")) {
+    tile.addEventListener("click", () => {
+      openTemplates();
+      if ($("templatesModal").open) {
+        $("templatesStack").value = tile.dataset.stack;
+        invalidateTemplates();
+      }
+    });
+  }
+  for (const shortcut of document.querySelectorAll("[data-shortcut]")) {
+    const target = $(shortcut.dataset.shortcut);
+    shortcut.addEventListener("click", () => target.click());
+    const sync = () => { shortcut.disabled = target.disabled; };
+    new MutationObserver(sync).observe(target, {attributes:true, attributeFilter:["disabled"]});
+    sync();
+  }
   $("templatesBtn").addEventListener("click", openTemplates);
   $("templatesPreviewBtn").addEventListener("click", previewTemplates);
   $("templatesSaveBtn").addEventListener("click", saveTemplates);
@@ -2689,6 +2706,10 @@
     set("dashReleaseFiles", notes?.count);
     set("dashNotesRange", notes ? (notes.base?.slice(0,12) || translate("Начало истории")) + " → " + notes.target.slice(0,12) : null);
     set("dashSelection", reviewReceipt && changes ? reviewReceipt.selected.length + translate(" из ") + changes.total : translate("Не подтверждён"));
+    for (const copy of document.querySelectorAll("[data-copy]")) {
+      const value = $(copy.dataset.copy).textContent;
+      if (copy.textContent !== value) copy.textContent = value;
+    }
     $("dashStepRepo").dataset.done = String(!!folder && !!name);
     $("dashStepSettings").dataset.done = String(!!folder && !!name && wizardStep > 1);
     $("dashStepNotes").dataset.done = String(!!notes);
@@ -2813,10 +2834,11 @@
     button.setAttribute("aria-label", button.textContent.trim());
     button.title = button.textContent.trim();
   }
-  $("forgeSearch").addEventListener("input", () => {
+  function filterNavigation() {
     const query = $("forgeSearch").value.trim().toLocaleLowerCase("ru-RU");
     for (const button of $("forgeNav").querySelectorAll("button")) button.hidden = button.id !== "reviewChangesBtn" && !button.textContent.toLocaleLowerCase(uiLanguage).includes(query);
-  });
+  }
+  $("forgeSearch").addEventListener("input", filterNavigation);
   document.addEventListener("keydown", event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !searchHidden.matches && !document.querySelector("dialog[open]")) {
       event.preventDefault();
@@ -3167,6 +3189,7 @@
     for(const button of $("forgeNav").querySelectorAll("button")) {
       button.setAttribute("aria-label",button.textContent.trim());button.title=button.textContent.trim();
     }
+    filterNavigation();
     $("sectionTitle").textContent=translate(pageTitles[currentPage]);
     renderDashboard();
     renderAccount();

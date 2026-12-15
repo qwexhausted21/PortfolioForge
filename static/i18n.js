@@ -1,6 +1,9 @@
 (() => {
   "use strict";
   const dictionary = {
+  "С возвращением!": "Good to see you back!",
+  "К проверке": "Review project",
+  "Параметры": "Settings",
   "Чтобы выбрать отдельные файлы, откройте «Просмотр изменений» в меню. Перед отправкой проверка выполняется повторно.": "To choose individual files, open Review changes in the sidebar. Checks are repeated before publishing.",
   "Результат требует проверки": "Result requires verification",
   "Конфликт публикации": "Publication conflict",
