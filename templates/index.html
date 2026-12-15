@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>PortfolioForge — публикация проектов на GitHub</title>
+    <link rel="icon" href="/static/icon.png" type="image/png">
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/vendor/marked-15.0.12.marked.umd.js" defer></script>
+    <script src="/static/vendor/dompurify-3.5.0.purify.min.js" defer></script>
+    <script src="/static/i18n.js" defer></script>
+    <script src="/static/script.js" defer></script>
+</head>
+<body>
+    <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="i-fork" viewBox="0 0 24 24"><path d="M6 6v12m12-12v2a4 4 0 0 1-4 4H6"/><circle cx="6" cy="4" r="2"/><circle cx="18" cy="4" r="2"/><circle cx="6" cy="20" r="2"/></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+        <symbol id="i-repo" viewBox="0 0 24 24"><path d="M19 3H7a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12V3Zm0 13H7a3 3 0 0 0-3 3M8 7h6m-6 4h4"/></symbol>
+        <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h6M8 13h8m-8 4h6"/></symbol>
+        <symbol id="i-key" viewBox="0 0 24 24"><circle cx="15.5" cy="8.5" r="5.5"/><path d="m11.6 12.4-7.1 7.1H2v-3l2-2h2v-2l2.2-2.2"/></symbol>
+        <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></symbol>
+        <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+        <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/></symbol>
+        <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+        <symbol id="i-stack" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7a9 9 0 0 0-15-2L2 8m0-5v5h5m-3 9a9 9 0 0 0 15 2l3-3m0 5v-5h-5"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M10 3h4l1 3 3 1 3-1 2 4-2 2 0 3 1 3-4 2-3-1-3 1-3-1-3 1-3-4 2-2v-3L2 8l4-2 3 1Z"/></symbol>
+        <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 11v6m0-10h.01"/></symbol>
+        <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></symbol>
+        <symbol id="i-merge" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="12" cy="20" r="2"/><path d="M5 7v3a7 7 0 0 0 7 7v1m7-11v3a7 7 0 0 1-7 7"/></symbol>
+    </svg>
+    <aside class="forge-sidebar" aria-label="Навигация">
+        <div class="forge-brand"><span class="forge-logo"><svg><use href="#i-code"/></svg></span><div><strong>PortfolioForge</strong><small>Публикация проектов</small></div></div>
+        <nav class="forge-nav" id="forgeNav">
+            <button type="button" class="forge-nav-item" data-nav="dashboard" aria-current="page"><svg><use href="#i-grid"/></svg><span>Главная</span></button>
+            <button type="button" class="forge-nav-item" id="openReposBtn" data-nav="repos"><svg><use href="#i-repo"/></svg><span>Репозитории</span></button>
+            <button type="button" class="forge-nav-item" id="reviewChangesBtn"><svg><use href="#i-fork"/></svg><span>Просмотр изменений</span></button>
+            <button type="button" class="forge-nav-item" id="generateChangelogBtn"><svg><use href="#i-doc"/></svg><span>Генератор ChangeLog</span></button>
+            <button type="button" class="forge-nav-item" data-nav="settings"><svg><use href="#i-settings"/></svg><span>Настройки репозитория</span></button>
+            <button type="button" class="forge-nav-item" id="templatesBtn"><svg><use href="#i-grid"/></svg><span>Шаблоны проектов</span></button>
+            <button type="button" class="forge-nav-item" id="mergeBtn"><svg><use href="#i-merge"/></svg><span>Слияние проектов</span></button>
+            <button type="button" class="forge-nav-item" id="openLibraryBtn" data-nav="library"><svg><use href="#i-stack"/></svg><span>Библиотека</span></button>
+            <button type="button" class="forge-nav-item" id="appSettingsBtn" data-nav="app-settings"><svg><use href="#i-settings"/></svg><span>Настройки</span></button>
+        </nav>
+        <div class="forge-decoration" aria-hidden="true"><div class="forge-wave"></div><div class="forge-wave second"></div><span class="forge-logo"><svg><use href="#i-code"/></svg></span></div>
+    </aside>
+    <header class="topbar">
+        <div class="wrap topbar-row">
+            <div class="brand forge-section-title"><strong id="sectionTitle">Главная</strong><span class="brand-caption" id="sectionRepo"></span></div>
+            <div class="forge-search"><label for="forgeSearch" class="visually-hidden">Поиск инструментов</label><input id="forgeSearch" type="search" placeholder="Поиск инструментов…" autocomplete="off"></div>
+            <nav aria-label="Аккаунт GitHub">
+                <button type="button" class="button" id="accountSwitchBtn" aria-label="Настройки аккаунтов"><svg><use href="#i-user"/></svg><span id="topAccount">Не подключён</span></button>
+            </nav>
+        </div>
+    </header>
+
+    <main class="wrap">
+        <p id="desktopSessionNotice" class="hint" role="status">Доступ к API предоставляется только в окне приложения PortfolioForge.</p>
+        <div id="homePage" class="forge-page">
+        <div class="intro">
+            <div><h1>Главная</h1><p>Управляйте репозиториями, создавайте релизы и публикуйте проекты.</p></div>
+            <div class="connection" id="tokenStatus" role="status"><span class="status-dot" aria-hidden="true"></span><span id="tokenStatusText">Проверяем подключение…</span></div>
+        </div>
+        <section class="forge-hero" aria-label="Этапы публикации">
+            <div class="forge-hero-row"><span class="forge-card-icon"><svg><use href="#i-repo"/></svg></span><div class="forge-hero-title"><h2 id="heroProjectName">Публикация проекта</h2><p id="heroProjectContext">Репозиторий не выбран</p></div></div>
+            <div class="forge-steps" aria-label="Этапы публикации">
+                <button type="button" id="dashStepRepo" data-wizard-step="0" aria-current="step">1. Проект</button>
+                <button type="button" id="dashStepSettings" data-wizard-step="1">2. Параметры</button>
+                <button type="button" id="dashStepNotes" data-wizard-step="2">3. Оформление</button>
+                <button type="button" id="dashStepScan" data-wizard-step="3">4. Проверка</button>
+                <button type="button" id="dashStepPublish" data-wizard-step="4" disabled>5. Публикация</button>
+                <button type="button" id="dashStepResult" data-wizard-step="5" disabled>6. Результат</button>
+            </div>
+        </section>
+        <div id="forgeDashboard" class="publication-wizard">
+            <form id="publishForm" class="workspace" novalidate>
+                <section class="project wizard-panel" data-wizard-panel="0" aria-labelledby="projectHeading">
+                    <h2 id="projectHeading" tabindex="-1">Выберите проект</h2>
+                <div class="folder-field">
+                    <span class="folder-mark"><svg><use href="#i-folder"/></svg></span>
+                    <div><strong>Папка проекта</strong><p id="folderPath">Папка не выбрана</p></div>
+                    <button type="button" class="button" id="selectFolderBtn">Выбрать папку</button>
+                </div>
+                    <p class="hint">Для существующего репозитория откройте «Репозитории» в меню и выберите проект для публикации.</p>
+                    <div class="fields">
+                    <label for="projectName">Название репозитория <span aria-hidden="true">*</span></label>
+                    <input id="projectName" required maxlength="100" pattern="[A-Za-z0-9_.\-]+" placeholder="my-portfolio" spellcheck="false" aria-describedby="nameHint">
+                    <p class="hint" id="nameHint">Латинские буквы, цифры, точки, дефисы и подчёркивания.</p>
+                    </div>
+                </section>
+                <section class="dispatch wizard-panel" data-wizard-panel="1" aria-labelledby="dispatchHeading" hidden>
+                    <h2 id="dispatchHeading" tabindex="-1">Параметры публикации</h2>
+                    <div class="fields">
+                    <label for="description">Описание</label>
+                    <textarea id="description" rows="2" placeholder="Что делает проект и для кого он нужен?"></textarea>
+                    <label for="techStack">Стек технологий</label>
+                    <input id="techStack" placeholder="Python, FastAPI, SQLite" aria-describedby="stackHint">
+                    <p class="hint" id="stackHint">Перечислите через запятую для бейджей в README.</p>
+                    <label for="demoLink">Ссылка на демо</label>
+                    <input id="demoLink" type="url" placeholder="https://example.com/demo" spellcheck="false">
+                </div>
+                <div class="dispatch-settings">
+                <fieldset class="visibility">
+                    <legend>Видимость нового репозитория</legend>
+                    <div class="radio-row">
+                        <label><input type="radio" name="repoVisibility" value="public" checked> Публичный</label>
+                        <label><input type="radio" name="repoVisibility" value="private"> Приватный</label>
+                    </div>
+                </fieldset>
+                <div class="branch-field">
+                    <label for="repoBranch">Ветка репозитория</label>
+                    <div class="branch-controls"><input id="repoBranch" value="main" placeholder="main" pattern="^[A-Za-z0-9_.\-/]+$" title="Латинские буквы, цифры, точки, дефисы, подчёркивания и слэши"><button type="button" class="button" id="loadBranchesBtn">Ветки GitHub</button></div>
+                    <select id="existingBranches" aria-label="Существующие ветки" hidden><option value="">Выберите существующую ветку</option></select>
+                    <p class="hint" id="branchHint" role="status">Введите новую ветку или загрузите существующие.</p>
+                </div>
+                <div class="release-field">
+                    <button type="button" id="viewTagsBtn" class="button">Релизы</button>
+                </div>
+                <label class="update"><input type="checkbox" id="updateExisting"> <span>Разрешить обновление существующего репозитория<small>Его видимость не изменится.</small></span></label>
+                </div>
+                </section>
+                <section class="project wizard-panel" data-wizard-panel="2" aria-labelledby="wizardReadmeHeading" hidden>
+                    <h2 id="wizardReadmeHeading" tabindex="-1">Оформление проекта</h2>
+                <div class="readme-row">
+                    <span class="document-mark"><svg><use href="#i-doc"/></svg></span>
+                    <div><strong>README.md</strong><p id="readmeState">Сгенерируем из данных проекта</p></div>
+                    <button type="button" class="button" id="toggleReadmeEditorBtn">Редактировать</button>
+                </div>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-doc"/></svg></span><div><h2>ChangeLog</h2><p>Локальный черновик выпуска</p></div></header><pre class="forge-notes" id="dashNotes">Черновик ещё не сформирован.</pre></section>
+                    <p class="hint">ChangeLog можно подготовить в генераторе из бокового меню.</p>
+                </section>
+                <section class="dispatch wizard-panel" data-wizard-panel="3" aria-labelledby="wizardReviewHeading" hidden>
+                    <h2 id="wizardReviewHeading" tabindex="-1">Проверка перед публикацией</h2>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-fork"/></svg></span><div><h2>Изменения перед публикацией</h2><p id="dashReviewState">Снимок ещё не проверен</p></div><button type="button" id="preflightBtn" class="button secondary" aria-controls="preflightResult" aria-describedby="preflightHint">Проверить проект</button></header><dl class="forge-list"><dt>Всего файлов</dt><dd id="dashFileCount">—</dd><dt>Добавлено</dt><dd class="positive" id="dashAdded">—</dd><dt>Изменено</dt><dd id="dashModified">—</dd><dt>Удалено</dt><dd class="negative" id="dashDeleted">—</dd></dl></section>
+                <div class="verification-panel">
+                    <details class="check-help"><summary>Что проверяет Preflight?</summary><p id="preflightHint" class="hint">Проверяем содержимое и историю Git без изменения файлов. Возможные секреты и файлы больше 100 МиБ блокируют публикацию; от 50 МиБ и артефакты сборки вызывают предупреждения. Неотслеживаемые файлы из .gitignore пропускаются, отслеживаемые — проверяются. Поиск секретов не заменяет ручную проверку.</p></details>
+                <div id="preflightResult" class="preflight-result" role="status" aria-live="polite" aria-atomic="true" tabindex="0"></div>
+                <p id="reviewSummary" class="hint" role="status" hidden></p>
+                </div>
+                    <p class="hint">Чтобы выбрать отдельные файлы, откройте «Просмотр изменений» в меню. Перед отправкой проверка выполняется повторно.</p>
+                </section>
+                <section class="project wizard-panel" data-wizard-panel="4" aria-labelledby="wizardRunHeading" hidden>
+                    <h2 id="wizardRunHeading" tabindex="-1">Публикация</h2>
+                    <p id="wizardRunState" class="hint" role="status"></p>
+                    <div id="progressSection" class="progress" hidden>
+                        <label for="progressBar" id="progressLabel">Подготовка…</label>
+                        <div class="wizard-progress"><progress id="progressBar" max="100" value="0"></progress><strong id="wizardPercent">0%</strong></div>
+                    </div>
+                    <button type="button" id="cancelPublishBtn" class="button" hidden>Отменить публикацию</button>
+                </section>
+                <section class="project wizard-panel" data-wizard-panel="5" aria-labelledby="wizardResultHeading" hidden>
+                    <h2 id="wizardResultHeading" tabindex="-1">Результат публикации</h2>
+                    <p id="wizardResultState" class="wizard-result-state" role="status"></p>
+                    <div class="publication-actions">
+                        <a id="goToRepoBtn" class="repo-link" target="_blank" rel="noopener noreferrer" hidden>Открыть опубликованный репозиторий ↗</a>
+                        <button type="button" id="createReleaseBtn" class="button" hidden>Добавить релиз</button>
+                    </div>
+                </section>
+                <div id="publishMessage" class="message" role="status" hidden></div>
+                <div id="wizardNavigation" class="wizard-navigation">
+                    <button type="button" id="wizardBackBtn" class="button secondary" hidden>Назад</button>
+                    <button type="button" id="wizardNextBtn" class="button primary">Далее</button>
+                    <button type="submit" id="publishBtn" class="button primary" hidden><svg><use href="#i-up"/></svg><span>Опубликовать на GitHub</span><svg id="publishSpinner" class="spinner" hidden viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round"/></svg></button>
+                </div>
+            </form>
+            <details class="forge-card wizard-overview" data-wizard-panel="0">
+                <summary>Сведения о проекте и аккаунте</summary>
+                <div class="forge-dashboard">
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-stack"/></svg></span><div><h2>Обзор репозитория</h2><p>Подтверждённые данные GitHub</p></div></header><div class="forge-stat-grid"><div><small>Основная ветка</small><strong id="dashDefaultBranch">—</strong></div><div><small>Последний релиз</small><strong id="dashLatestRelease">—</strong></div><div><small>Issues</small><strong id="dashIssues">—</strong></div><div><small>Звёзды</small><strong id="dashStars">—</strong></div><div><small>Форки</small><strong id="dashForks">—</strong></div><div><small>Размер, КиБ</small><strong id="dashSize">—</strong></div></div></section>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-terminal"/></svg></span><div><h2>Недавняя активность</h2><p>Текущий сеанс</p></div></header><ol class="forge-activity" id="dashActivity"><li>Операций пока нет.</li></ol></section>
+                </div>
+          <aside class="forge-right" aria-label="Аккаунт и сводка">
+            <section class="forge-card" id="projectMetadata"><header><span class="forge-card-icon teal"><svg><use href="#i-stack"/></svg></span><div><h2>Метаданные проекта</h2><p>Текущий контекст репозитория</p></div></header>
+              <dl class="forge-list"><dt>Репозиторий</dt><dd id="metaRepo">—</dd><dt>Владелец</dt><dd id="metaOwner">—</dd><dt>Видимость</dt><dd id="metaVisibility">—</dd><dt>Целевая ветка</dt><dd id="metaBranch">—</dd><dt>Последний коммит</dt><dd id="metaCommit">—</dd><dt>Последний релиз</dt><dd id="metaRelease">—</dd><dt>Целевой релиз</dt><dd id="metaTarget">—</dd></dl>
+              <p class="forge-status" id="metaStatus" role="status">Проверка не выполнена</p>
+            </section>
+            <section class="forge-card" id="accountCard" aria-label="Аккаунт GitHub">
+                <header><span class="forge-card-icon teal" aria-hidden="true"><svg><use href="#i-user"/></svg></span><div><h2 id="accountName">Аккаунт GitHub</h2><p id="accountLogin">Не подключён</p></div></header>
+                <p id="accountResult" class="message" role="status" hidden></p>
+                <p id="accountBio" class="hint" hidden></p>
+                <dl class="forge-list" id="accountDetails" hidden></dl>
+                <button type="button" id="profileBtn" class="button secondary" disabled>Мой профиль и README</button>
+                <button type="button" id="accountRefreshBtn" class="button">Обновить аккаунт</button>
+            </section>
+            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-up"/></svg></span><div><h2>Сводка релиза</h2><p>Локальный черновик, не опубликованный релиз</p></div></header><div class="forge-release" id="dashReleaseTarget">Версия не задана</div><dl class="forge-list"><dt>Коммитов в черновике</dt><dd id="dashReleaseFiles">—</dd><dt>Диапазон черновика</dt><dd id="dashNotesRange">—</dd><dt>Выбор файлов публикации</dt><dd id="dashSelection">Не подтверждён</dd></dl><p class="forge-callout">Публикация проекта и создание релиза — отдельные подтверждаемые операции.</p></section>
+          </aside>
+            </details>
+        </div>
+        <details class="journal" id="journal">
+            <summary><svg><use href="#i-terminal"/></svg><strong>Журнал операций</strong><span id="wsStatus"><span class="status-dot" aria-hidden="true"></span><span>Подключаемся…</span></span></summary>
+            <div class="journal-content"><button type="button" class="button" id="clearLogsBtn">Очистить журнал</button><div id="logsContainer" role="log" aria-label="Сообщения журнала"></div></div>
+        </details>
+        <footer>PortfolioForge v0.9.0-beta <span>Локальная публикация через Git</span></footer>
+        </div>
+        <section id="settingsPage" class="forge-page" aria-labelledby="settingsPageTitle" hidden>
+          <div class="intro"><div><h1 id="settingsPageTitle">Настройки</h1><p>Оформление, язык и аккаунты GitHub.</p></div></div>
+          <div class="settings-grid">
+            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-sun"/></svg></span><div><h2>Внешний вид</h2><p>Выберите оформление приложения.</p></div></header>
+              <div class="theme-sample"><span class="theme-sample-side"></span><span class="theme-sample-body"><i></i><i></i><i></i></span></div>
+              <button type="button" class="button secondary" id="toggleThemeBtn" aria-label="Переключить тему"><svg><use href="#i-moon"/></svg><span id="themeLabel">Светлая тема</span></button>
+            </section>
+            <section class="forge-card"><header><span class="forge-card-icon teal"><svg><use href="#i-doc"/></svg></span><div><h2>Язык</h2><p>Язык интерфейса приложения.</p></div></header>
+              <label for="languageSelect">Язык приложения</label><select id="languageSelect"><option value="ru">Русский</option><option value="en">English</option></select>
+              <p id="preferencesResult" class="message" role="status" hidden></p>
+            </section>
+            <section class="forge-card settings-wide" id="settingsAccounts" tabindex="-1"><header><span class="forge-card-icon teal"><svg><use href="#i-user"/></svg></span><div><h2>Аккаунты GitHub</h2><p>Добавление и переключение аккаунтов.</p></div></header>
+              <div id="accountList" class="account-list"></div><p id="accountListResult" class="message" role="status" hidden></p>
+              <button type="button" class="button primary" id="openTokenModalBtn"><svg><use href="#i-key"/></svg>Добавить аккаунт</button>
+            </section>
+            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-refresh"/></svg></span><div><h2>Обновления</h2><p id="settingsCurrentVersion">PortfolioForge v0.9.0-beta</p></div></header>
+              <button type="button" class="button secondary" id="settingsUpdateBtn">Проверить обновления</button>
+            </section>
+            <section class="forge-card" id="aboutAuthorSection"><header><span class="forge-card-icon"><svg><use href="#i-info"/></svg></span><div><h2>Об авторе</h2></div></header>
+            <div class="author-profile">
+                <div class="author-avatar" role="img" aria-label="Локальный аватар-заглушка QW">QW</div>
+                <div><h3>qwexhausted</h3><p class="hint">Разработчик PortfolioForge</p></div>
+            </div>
+            <p class="hint" id="authorProfileUrl">https://github.com/qwexhausted21</p>
+            <p id="authorResult" class="message" role="status" hidden></p>
+            <div class="dialog-actions"><button type="button" class="button primary" id="authorOpenBtn">Открыть GitHub</button></div>
+
+            </section>
+          </div>
+        </section>
+        <section id="reposPage" class="forge-page" aria-labelledby="reposPageTitle" hidden>
+          <div class="intro"><div><h1 id="reposPageTitle">Репозитории</h1><p>Просмотр GitHub внутри PortfolioForge.</p></div><button type="button" class="button secondary" id="repoBrowseRefresh">Обновить</button></div>
+          <div class="repo-browser">
+            <section class="forge-card"><label for="repoBrowseSearch">Поиск репозитория</label><input type="search" id="repoBrowseSearch" autocomplete="off" placeholder="Поиск по имени…"><p id="repoBrowseListResult" class="message" role="status" hidden></p><div id="repoBrowseList" class="repo-browser-list"></div><button type="button" class="button" id="repoBrowseMore" hidden>Загрузить ещё</button></section>
+            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-repo"/></svg></span><div><h2 id="repoBrowseName">Репозиторий не выбран</h2><p id="repoBrowseDescription"></p></div></header>
+              <p id="repoBrowseResult" class="message" role="status" hidden></p>
+              <div id="repoBrowseContent" hidden>
+                <div class="repo-browser-actions"><button type="button" id="repoBrowseUse" class="button primary">Выбрать для публикации</button><button type="button" id="repoBrowseSettings" class="button secondary">Настройки репозитория</button><label for="repoBrowseBranch">Ветка</label><input id="repoBrowseBranch" list="repoBrowseBranches" maxlength="255" spellcheck="false"><datalist id="repoBrowseBranches"></datalist><button type="button" class="button" id="repoBrowseBranchGo">Открыть ветку</button></div>
+                <dl class="forge-list"><dt>Видимость</dt><dd id="repoBrowseVisibility">—</dd><dt>Основной язык</dt><dd id="repoBrowseLanguage">—</dd><dt>Последний коммит</dt><dd id="repoBrowseHead">—</dd></dl>
+                <div class="repo-browser-tabs" role="group" aria-label="Содержимое репозитория"><button type="button" class="button" id="repoFilesTab" aria-pressed="true">Файлы</button><button type="button" class="button" id="repoCommitsTab" aria-pressed="false">Коммиты</button><button type="button" class="button" id="repoReleasesTab" aria-pressed="false">Релизы</button></div>
+                <div id="repoFilesPanel"><div class="repo-path"><button type="button" class="button" id="repoBrowseUp">Выше</button><code id="repoBrowsePath">/</code></div><div id="repoBrowseFiles" class="repo-browser-list"></div><pre id="repoBrowseFileText" class="repo-file-text" hidden></pre></div>
+                <div id="repoCommitsPanel" hidden class="repo-browser-list"></div><div id="repoReleasesPanel" hidden class="repo-browser-list"></div>
+              </div>
+            </section>
+          </div>
+        </section>
+    <section id="libraryDrawer" class="forge-page library-page" aria-labelledby="libraryTitle" hidden>
+        <div class="forge-card">
+            <header class="dialog-header"><h2 id="libraryTitle">Библиотека</h2></header>
+            <p class="hint">Сохранённые репозитории и проекты из вашего аккаунта GitHub.</p>
+            <div class="library-actions"><button type="button" class="button" id="loadSavedReposBtn">Сохранённые</button><button type="button" class="button" id="loadUserReposBtn">Мои на GitHub</button></div>
+            <form id="manualAddForm">
+                <label for="manualRepoUrl">Добавить по ссылке</label>
+                <div class="manual-row"><input id="manualRepoUrl" type="url" placeholder="https://github.com/owner/repo" required><button class="button" type="submit" data-library-write="true">Добавить</button></div>
+            </form>
+            <p id="libraryResult" class="message" role="status" hidden></p>
+            <label for="librarySearch">Фильтр репозиториев</label><input id="librarySearch" type="search" autocomplete="off" placeholder="Поиск по имени…"><div id="libraryReposList" class="repo-grid"></div>
+        </div>
+    </section>
+    </main>
+
+    <dialog id="updatesModal" class="editor-dialog" aria-labelledby="updatesTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="updatesTitle">Обновления PortfolioForge</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint">Проверка публичных релизов qwexhausted21/PortfolioForge без токена GitHub.</p>
+            <p id="updatesCurrent" class="hint"></p>
+            <button type="button" class="button" id="updatesCheckBtn">Проверить обновления</button>
+            <p id="updatesResult" class="message" role="status" hidden></p>
+            <div id="updatesDetails" hidden>
+                <h3 id="updatesVersion"></h3>
+                <iframe id="updatesNotes" class="preview-content" title="Заметки к выпуску" sandbox="" referrerpolicy="no-referrer"></iframe>
+                <p id="updatesAsset" class="hint"></p>
+                <p class="hint">SHA-256 проверяет соответствие опубликованной контрольной сумме, но не заменяет цифровую подпись. Установщик не запускается автоматически.</p>
+                <div class="dialog-actions"><button type="button" class="button primary" id="updatesDownloadBtn" disabled>Скачать установщик</button></div>
+            </div>
+            <p id="updatesSaved" class="hint"></p>
+        </div>
+    </dialog>
+
+
+
+    <dialog id="tokenModal" aria-labelledby="tokenTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="tokenTitle">Токен GitHub</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint">Введите Personal Access Token с необходимыми правами. Приложение подтвердит аккаунт через GitHub и сохранит токен в защищённом локальном хранилище.</p>
+            <label for="tokenInput">Токен</label>
+            <input id="tokenInput" type="password" placeholder="ghp_…" autocomplete="off" spellcheck="false">
+            <p id="tokenResult" class="message" role="status" hidden></p>
+            <div class="dialog-actions"><button type="button" class="button" id="validateTokenBtn">Проверить токен</button><button type="button" class="button primary" id="saveTokenBtn">Добавить аккаунт</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="profileModal" class="editor-dialog" aria-labelledby="profileTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="profileTitle">Мой профиль GitHub</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p id="profileIdentity" class="hint"></p>
+            <a id="profileLink" class="repo-link" target="_blank" rel="noopener noreferrer">Открыть профиль на GitHub ↗</a>
+            <p class="hint">Редактируется только README.md вашего публичного репозитория login/login. Сохранение создаёт отдельный коммит на GitHub; README локального проекта не изменяется.</p>
+            <p id="profileResult" class="message" role="status" hidden></p>
+            <div id="profileEditorPanel" hidden>
+                <label for="profileReadmeEditor">README.md профиля</label>
+                <textarea id="profileReadmeEditor" rows="12" spellcheck="false" maxlength="262144"></textarea>
+                <button type="button" class="button" id="profilePreviewBtn">Предпросмотр</button>
+                <iframe id="profilePreview" class="preview-content" title="Предпросмотр README профиля" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+                <label class="update"><input type="checkbox" id="profileConfirm"> Подтверждаю сохранение README в публичном профиле GitHub.</label>
+            </div>
+            <div class="dialog-actions"><button type="button" class="button" id="profileReloadBtn">Загрузить README</button><button type="button" class="button primary" id="profileSaveBtn" disabled>Сохранить на GitHub</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="readmeModal" class="editor-dialog" aria-labelledby="readmeTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="readmeTitle">Редактор README.md</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint">Текст будет использован во временной копии при публикации. Исходная папка не изменяется.</p>
+            <label for="readmeEditor">Текст Markdown</label>
+            <div class="readme-tabs">
+                <button type="button" class="tab-button active" id="tabEdit" data-tab="edit">Редактировать</button>
+                <button type="button" class="tab-button" id="tabPreview" data-tab="preview">Предпросмотр</button>
+            </div>
+            <div id="readmeEditView">
+                <textarea id="readmeEditor" rows="14" spellcheck="false"></textarea>
+            </div>
+            <div id="readmePreviewView" hidden>
+                <p class="hint">В предпросмотре ссылки не открываются.</p>
+                <iframe id="readmePreviewContent" class="preview-content" title="Предпросмотр README"
+                        sandbox="" referrerpolicy="no-referrer"></iframe>
+            </div>
+            <p id="readmeResult" class="message" role="status" hidden></p>
+            <div class="dialog-actions"><button type="button" class="button" id="generateReadmeBtn">Сгенерировать заново</button><button type="button" class="button primary" id="saveReadmeBtn">Использовать этот текст</button></div>
+        </div>
+    </dialog>
+
+    <template id="readmePreviewHead">
+        <meta charset="utf-8">
+        <meta name="referrer" content="no-referrer">
+        <meta http-equiv="Content-Security-Policy"
+              content="default-src 'none'; img-src https: http:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+        <style>
+            :root { color: #172637; background: #fff; color-scheme: light; }
+            :root[data-theme="dark"] { color: #edf4fb; background: #172333; color-scheme: dark; }
+            body { margin: 12px; font: 14px/1.6 system-ui, sans-serif; overflow-wrap: anywhere; }
+            h1, h2, h3 { border-bottom: 1px solid currentColor; }
+            pre { padding: 10px; border-radius: 4px; overflow: auto; background: rgb(127 127 127 / 15%); }
+            blockquote { margin-inline: 0; padding-inline-start: 12px; border-inline-start: 3px solid currentColor; }
+            table { border-collapse: collapse; }
+            th, td { border: 1px solid currentColor; padding: 4px 8px; }
+            img { max-width: 100%; height: auto; vertical-align: middle; }
+            a { text-decoration: underline; }
+        </style>
+    </template>
+
+    <dialog id="releaseModal" class="editor-dialog" aria-labelledby="releaseTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="releaseTitle">Релизы</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint">Управляйте тегами, ChangeLog и файлами релиза выбранного репозитория.</p>
+            <div class="release-repo-input">
+                <label for="releaseRepoName">Полное имя репозитория (owner/repo)</label>
+                <input id="releaseRepoName" type="text" placeholder="qwexhausted21/PortfolioForge" spellcheck="false">
+            </div>
+            <div id="releaseRepoInfo" class="message" role="status" hidden></div>
+            <div class="release-tabs">
+                <button type="button" class="tab-button active" id="releaseTabTags" data-tab="tags">Теги</button>
+                <button type="button" class="tab-button" id="releaseTabChangelog" data-tab="changelog">ChangeLog</button>
+                <button type="button" class="tab-button" id="releaseTabAssets" data-tab="assets">Файлы релиза</button>
+            </div>
+            <div id="releaseTagsView">
+                <p id="releaseTagsResult" class="message" role="status" hidden></p>
+                <div id="releaseTagsList"></div>
+            </div>
+            <div id="releaseChangelogView" hidden>
+                <label for="releaseChangelogEditor">Описание релиза (Markdown)</label>
+                <div class="markdown-tools"><button type="button" class="button" id="releaseChangelogFile">Выбрать ChangeLog (.md)</button><button type="button" class="button" id="releaseChangelogPreviewBtn" aria-pressed="false">Предпросмотр</button><button type="button" class="button" id="releaseGenerateChangelogBtn">Сгенерировать</button></div>
+                <textarea id="releaseChangelogEditor" rows="10" spellcheck="false"></textarea>
+                <iframe id="releaseChangelogPreview" class="preview-content" title="Предпросмотр ChangeLog" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+                <p id="releaseChangelogResult" class="message" role="status" hidden></p>
+                <div class="dialog-actions"><button type="button" class="button" id="releaseChangelogSaveBtn">Сохранить ChangeLog</button></div>
+            </div>
+            <div id="releaseAssetsView" hidden>
+                <p id="releaseAssetsResult" class="message" role="status" hidden></p>
+                <div id="releaseAssetsList"></div>
+                <div class="release-upload">
+                    <label for="releaseAssetFile">Добавить файлы для загрузки</label>
+                    <input id="releaseAssetFile" type="file" multiple>
+                    <div id="releaseAssetQueue" aria-live="polite"></div>
+                    <label for="releaseAssetName">Имя на GitHub (для одного файла)</label>
+                    <input id="releaseAssetName" type="text" placeholder="example.zip">
+                    <div class="dialog-actions"><button type="button" class="button primary" id="releaseAssetUploadBtn">Загрузить файлы</button></div>
+                </div>
+            </div>
+            <div class="dialog-actions"><button type="button" class="button" id="releaseRefreshBtn">Обновить</button><button type="button" class="button primary" id="addReleaseBtn">Добавить релиз</button><button type="button" class="button" data-close>Закрыть</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="pushConflictModal" class="dialog-inner" style="width: min(460px, calc(100% - 24px));">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2>Конфликт пуша</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint" id="pushConflictMessage">На GitHub есть изменения, которых нет локально. Выберите действие:</p>
+            <div class="dialog-actions" style="justify-content: center; gap: 12px;">
+                <button type="button" class="button" id="pushConflictMergeBtn">Автоматическое слияние</button>
+                <button type="button" class="button primary" id="pushConflictForceBtn">Перезаписать (force push)</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="createReleaseModal" class="editor-dialog" aria-labelledby="createReleaseTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="createReleaseTitle">Создать релиз</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint" id="createReleaseTarget"></p>
+            <p class="hint">Новый тег создаётся для ветки по умолчанию. Существующий тег не изменяется.</p>
+            <label for="createReleaseTag">Версия (тег)</label>
+            <input id="createReleaseTag" type="text" value="v0.1.0" placeholder="v0.1.0" pattern="^[A-Za-z0-9_.\-]+$" title="Например, v0.1.0">
+            <label class="update"><input type="checkbox" id="reuseReleaseTag"> Использовать уже существующий тег (без изменения его коммита)</label>
+            <label for="createReleaseBody">Описание релиза (Markdown)</label>
+            <div class="markdown-tools"><button type="button" class="button" id="createReleaseFile">Выбрать ChangeLog (.md)</button><button type="button" class="button" id="createReleasePreviewBtn" aria-pressed="false">Предпросмотр</button><button type="button" class="button" id="createGenerateChangelogBtn">Сгенерировать</button></div>
+            <textarea id="createReleaseBody" rows="6" spellcheck="false"></textarea>
+            <iframe id="createReleasePreview" class="preview-content" title="Предпросмотр описания релиза" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+            <p id="createReleaseResult" class="message" role="status" hidden></p>
+            <div class="dialog-actions"><button type="button" class="button" id="createReleaseCancelBtn">Отмена</button><button type="button" class="button primary" id="createReleaseConfirmBtn">Создать релиз</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="templatesModal" class="editor-dialog" aria-labelledby="templatesTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="templatesTitle">Шаблоны проекта</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint" id="templatesSource"></p>
+            <label for="templatesStack">Стек</label>
+            <select id="templatesStack"><option value="universal">Универсальный</option><option value="python">Python</option><option value="javascript">JavaScript / TypeScript</option><option value="rust">Rust</option></select>
+            <label for="templatesName">Имя проекта</label><input id="templatesName" maxlength="100">
+            <label for="templatesVersion">Версия</label><input id="templatesVersion" maxlength="100" placeholder="v0.1.0">
+            <fieldset id="templatesFiles"><legend>Создать файлы</legend>
+                <div class="template-files">
+                    <label><input type="checkbox" value="README.md" checked> README.md</label>
+                    <label><input type="checkbox" value=".gitignore" checked> .gitignore</label>
+                    <label><input type="checkbox" value="LICENSE"> LICENSE</label>
+                    <label><input type="checkbox" value="CONTRIBUTING.md" checked> CONTRIBUTING.md</label>
+                    <label><input type="checkbox" value="CHANGELOG.md" checked> CHANGELOG.md</label>
+                </div>
+            </fieldset>
+            <div id="templatesLicenseFields" hidden>
+                <label for="templatesLicense">Лицензия</label><select id="templatesLicense"><option value="">Не выбрана</option><option value="MIT">MIT</option><option value="0BSD">BSD Zero Clause</option></select>
+                <label for="templatesHolder">Правообладатель</label><input id="templatesHolder" maxlength="200">
+                <label for="templatesYear">Год</label><input id="templatesYear" maxlength="4" inputmode="numeric">
+            </div>
+            <button type="button" id="templatesPreviewBtn" class="button">Подготовить предпросмотр</button>
+            <div id="templatesPreviewArea" hidden>
+                <label for="templatesPreviewFile">Файл</label><select id="templatesPreviewFile"></select>
+                <textarea id="templatesPreviewText" rows="9" readonly spellcheck="false" aria-label="Содержимое файла"></textarea>
+                <p id="templatesExisting" class="hint"></p>
+            </div>
+            <p id="templatesResult" class="message" role="status" hidden></p>
+            <p class="hint">Будут созданы только отсутствующие файлы. Никаких коммитов и отправки на GitHub.</p>
+            <div class="dialog-actions"><button type="button" class="button" data-close>Закрыть</button><button type="button" class="button primary" id="templatesSaveBtn" disabled>Создать файлы</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="changelogModal" class="editor-dialog" aria-labelledby="changelogTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="changelogTitle">Генератор ChangeLog</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint" id="changelogSource"></p>
+            <p class="hint" id="changelogDestination"></p>
+            <p class="hint">Только локальные коммиты. Названия сохраняются на исходном языке в обоих разделах; отредактируйте перевод вручную.</p>
+            <label for="changelogVersion">Версия выпуска</label>
+            <input id="changelogVersion" type="text" maxlength="100" placeholder="v1.0.0">
+            <label for="changelogBase">Предыдущая ревизия (тег, ветка, полный SHA)</label>
+            <input id="changelogBase" type="text" list="changelogRefs" spellcheck="false" maxlength="1024" placeholder="refs/tags/v1">
+            <label class="update"><input id="changelogInitial" type="checkbox"> Включить всю историю до целевой ревизии (первый выпуск)</label>
+            <label for="changelogTarget">Целевая ревизия</label>
+            <input id="changelogTarget" type="text" list="changelogRefs" spellcheck="false" maxlength="1024" value="HEAD">
+            <datalist id="changelogRefs"></datalist>
+            <div class="markdown-tools"><button type="button" class="button primary" id="changelogGenerate">Сгенерировать черновик</button><button type="button" class="button" id="changelogPreviewBtn" aria-pressed="false">Предпросмотр</button></div>
+            <p class="hint" id="changelogRange"></p>
+            <label for="changelogDraft">Черновик Markdown</label>
+            <textarea id="changelogDraft" rows="8" spellcheck="false"></textarea>
+            <iframe id="changelogPreview" class="preview-content" title="Предпросмотр черновика ChangeLog" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+            <p id="changelogResult" class="message" role="status" hidden></p>
+            <div class="dialog-actions"><button type="button" class="button" data-close>Закрыть</button><button type="button" class="button primary" id="changelogUseBtn" hidden>Перенести в релиз</button></div>
+        </div>
+    </dialog>
+
+    <dialog id="mergeModal" class="editor-dialog changes-dialog" aria-labelledby="mergeTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="mergeTitle">Слияние проектов</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p class="hint">Исходные файлы и индексы не меняются. Непересекающиеся правки объединяются автоматически; для пересекающихся выберите общую стратегию.</p>
+            <label for="mergeMode">Режим</label>
+            <select id="mergeMode"><option value="local">Два локальных проекта / ревизии</option><option value="remote">Локальный проект + ветка GitHub</option></select>
+            <div id="mergeLocal">
+                <div class="merge-source-grid">
+                    <section><h3>Источник A</h3><button type="button" class="button" id="mergeLeftBtn">Выбрать папку A</button><p class="hint" id="mergeLeftPath">Не выбрана</p><label for="mergeLeftRevision">Ревизия A</label><input id="mergeLeftRevision" list="mergeLeftRefs" value="WORKTREE" maxlength="1024"><datalist id="mergeLeftRefs"><option value="WORKTREE"><option value="HEAD"></datalist></section>
+                    <section><h3>Источник B</h3><button type="button" class="button" id="mergeRightBtn">Выбрать папку B</button><p class="hint" id="mergeRightPath">Не выбрана</p><label for="mergeRightRevision">Ревизия B</label><input id="mergeRightRevision" list="mergeRightRefs" value="WORKTREE" maxlength="1024"><datalist id="mergeRightRefs"><option value="WORKTREE"><option value="HEAD"></datalist></section>
+                </div>
+                <p class="hint">WORKTREE — текущие рабочие файлы, HEAD — последний коммит. Для ветки укажите refs/heads/имя, для тега refs/tags/имя или полный SHA. Для слияния веток можно выбрать одну папку с разными ревизиями.</p>
+                <div class="merge-source-grid"><section><button type="button" class="button" id="mergeDestinationBtn">Папка для результата</button><p class="hint" id="mergeDestinationPath">Не выбрана</p></section><section><label for="mergeName">Имя нового проекта</label><input id="mergeName" maxlength="100" value="merged-project"></section></div>
+            </div>
+            <div id="mergeRemote" hidden><p id="mergeRemoteTarget" class="hint"></p><p class="hint">Используется выбранный проект, его README из редактора и целевая ветка формы публикации. Результат будет проверен перед отправкой; это действие ещё ничего не публикует.</p></div>
+            <label for="mergePolicy">Стратегия конфликтов</label>
+            <select id="mergePolicy"><option value="stop">Остановиться при конфликте</option><option value="local">Приоритет A / локального проекта</option><option value="remote">Приоритет B / GitHub</option></select>
+            <label class="update"><input id="mergeUnrelated" type="checkbox"> Разрешить объединение независимых историй (без общей базы)</label>
+            <p class="hint">Приоритет затрагивает только конфликтующие изменения. Неоднозначные переименования, ссылки, подмодули и несовместимые пути блокируются. Совместимость кода автоматически не гарантируется.</p>
+            <button type="button" class="button primary" id="mergePreviewBtn">Предпросмотр слияния</button>
+            <p id="mergeResult" class="message" role="status" hidden></p>
+            <div id="mergePlan" hidden>
+                <p id="mergeSummary" class="hint"></p>
+                <h3>Конфликты и решения</h3><ul id="mergeConflicts" class="merge-list"></ul>
+                <h3>Изменения относительно B</h3><ul id="mergeChanges" class="merge-list"></ul>
+                <label class="update"><input type="checkbox" id="mergeConfirmHistory"> Подтверждаю сохранение достижимой истории обоих источников в новом локальном проекте.</label>
+                <div class="dialog-actions"><button type="button" class="button primary" id="mergeApplyBtn" disabled>Создать результат слияния</button></div>
+            </div>
+            <p id="mergeSaved" class="hint"></p>
+        </div>
+    </dialog>
+
+    <dialog id="changesModal" class="editor-dialog changes-dialog" aria-labelledby="changesTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="changesTitle">Изменения перед публикацией</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <p id="changesResult" class="message" role="status" hidden></p>
+            <div id="changesMergeInfo" hidden><h3>Автоматическое слияние</h3><p id="changesMergeBase" class="hint"></p><ul id="changesMergeConflicts" class="merge-list"></ul></div>
+            <div id="changesContent" hidden>
+                <p id="changesTarget" class="hint"></p>
+                <p id="changesRestriction" class="hint"></p>
+                <label id="changesHistoryWarning" class="update" hidden><input type="checkbox" id="changesConfirmHistory"> <span>Подтверждаю отправку истории Git, включая ранее удалённые файлы, отсутствующие в итоговом diff.</span></label>
+                <div class="changes-toolbar">
+                    <input id="changesSearch" type="search" placeholder="Поиск по пути" aria-label="Поиск файла">
+                    <button type="button" class="button" id="changesAllBtn">Выбрать все</button>
+                    <button type="button" class="button" id="changesNoneBtn">Снять выбор</button>
+                </div>
+                <p id="changesCount" class="hint" role="status"></p>
+                <div id="changesList" class="changes-list"></div>
+                <div class="changes-pagination">
+                    <button type="button" class="button" id="changesPrevBtn">Назад</button>
+                    <span id="changesPage" class="hint"></span>
+                    <button type="button" class="button" id="changesNextBtn">Далее</button>
+                </div>
+                <h3 id="changesDiffTitle">Git Diff</h3>
+                <pre id="changesDiff" class="changes-diff" tabindex="0">Выберите файл для просмотра.</pre>
+                <p class="hint">Текстовый diff ограничен по объёму. Бинарные, крупные или скрытые по соображениям безопасности данные не выводятся. Проверка содержимого и истории остаётся обязательной.</p>
+            </div>
+            <div class="dialog-actions">
+                <button type="button" class="button secondary" id="changesMergeBtn">Стратегия слияния</button>
+                <button type="button" class="button" id="changesResetBtn">Без выбора (весь проект)</button>
+                <button type="button" class="button primary" id="changesUseBtn" disabled>Подтвердить выбор</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="repoOverviewModal" class="editor-dialog" aria-labelledby="repoOverviewTitle">
+        <div class="dialog-inner">
+            <header class="dialog-header"><h2 id="repoOverviewTitle">Обзор репозитория</h2><button type="button" class="icon-button" data-close aria-label="Закрыть"><svg><use href="#i-close"/></svg></button></header>
+            <div class="overview-heading"><strong id="overviewRepoName"></strong><button type="button" class="button" id="overviewRefreshBtn">Обновить</button></div>
+            <p id="overviewResult" class="message" role="status" hidden></p>
+            <div id="overviewContent" hidden>
+                <p id="overviewDescription" class="overview-description"></p>
+                <div id="overviewStats" class="overview-stats"></div>
+                <dl class="overview-details">
+                    <dt>Видимость</dt><dd id="overviewVisibility"></dd>
+                    <dt>Основной язык</dt><dd id="overviewLanguage"></dd>
+                    <dt>Основная ветка</dt><dd id="overviewBranch"></dd>
+                    <dt>Последний коммит</dt><dd id="overviewCommit"></dd>
+                    <dt>Последний релиз</dt><dd id="overviewRelease"></dd>
+                </dl>
+                <p id="overviewWarnings" class="hint" role="status"></p>
+                <details id="overviewSettings">
+                    <summary>Настройки репозитория</summary>
+                    <p class="hint" id="overviewPermission"></p>
+                    <form id="overviewSettingsForm">
+                        <label for="overviewEditDescription">Описание</label>
+                        <textarea id="overviewEditDescription" rows="2" maxlength="350"></textarea>
+                        <label for="overviewHomepage">Сайт проекта</label>
+                        <input id="overviewHomepage" type="url" maxlength="2048" placeholder="https://example.com">
+                        <label for="overviewTopics">Topics (через запятую)</label>
+                        <input id="overviewTopics" type="text" placeholder="python, developer-tools">
+                        <label for="overviewDefaultBranch">Основная ветка</label>
+                        <input id="overviewDefaultBranch" type="text" maxlength="255" spellcheck="false">
+                        <p class="hint">Укажите существующую ветку. Изменение требует отдельного подтверждения.</p>
+                        <div class="dialog-actions"><button type="submit" class="button primary" id="overviewSaveBtn">Сохранить настройки</button></div>
+                    </form>
+                </details>
+            </div>
+        </div>
+    </dialog>
+
+
+</body>
+</html>
