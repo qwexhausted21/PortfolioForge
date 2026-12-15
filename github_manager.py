@@ -123,6 +123,9 @@ class GitHubManager:
         if token is None:
             load_dotenv(self.env_path)
         self.token: str | None = os.getenv("GITHUB_TOKEN") if token is None else token
+        # Older launchers copied this literal prompt from .env.example on first run.
+        if token is None and self.token == 'ghp_ваш_токен_здесь':
+            self.token = None
         self.github: Github | None = Github(self.token) if self.token else None
         self.managed_account = False
         self.last_repo_url: str | None = None

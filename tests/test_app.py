@@ -2017,3 +2017,36 @@ def test_check_then_add_same_legacy_identity_rechecks_without_duplicate_requests
     assert added.status_code == 200
     assert added.json()["active"] == 101
     assert sum(m.profile_account.call_count for m in managers) == 2
+
+
+def test_first_account_after_launcher_copied_example(client, monkeypatch, tmp_path):
+    from account_store import AccountStore
+    store = AccountStore(tmp_path / "secrets")
+    monkeypatch.setattr(app_module, "account_store", store)
+    env_path = tmp_path / ".env"
+    original = "GITHUB_TOKEN=ghp_ваш_токен_здесь\n"
+    env_path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(app_module, "ENV_PATH", env_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.delenv("GITHUB_TOKEN")
+    client.headers[app_module.ACCOUNT_HEADER] = client.get("/accounts").json()["generation"]
+    candidate = "dummy_first_fixture"
+    verified = []
+
+    def profile(manager):
+        verified.append(manager.token)
+        return {"id": 101, "login": "fixture-user"}
+
+    monkeypatch.setattr(app_module.GitHubManager, "profile_account", profile)
+    checked = client.post("/validate-token", json={"token": candidate})
+    added = client.post("/accounts/add", json={"token": candidate, "confirm": True})
+    assert checked.json()["ok"] is True
+    assert added.status_code == 200
+    assert verified == [candidate, candidate]
+    assert AccountStore(store.directory).active()["id"] == 101
+    assert env_path.read_text(encoding="utf-8") == original
+
+
+def test_launcher_template_has_no_default_account():
+    from dotenv import dotenv_values
+    assert not dotenv_values(Path(app_module.__file__).parent / ".env.example").get("GITHUB_TOKEN")
