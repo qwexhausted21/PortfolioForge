@@ -37,12 +37,16 @@ logs/
 /.codex/
 /.cursor/
 /AGENT.md
+/AGENTS.md
 /CLAUDE.md
+/BACKLOG.md
+/PROJECT_MAP.md
 /opencode.json
 /opencode.jsonc
 /docs/agents/
 /forge_dispatch.py
 /tests/test_forge_dispatch.py
+/codex-setup.sh
 
 # Build products, environments, temporary files
 venv/
