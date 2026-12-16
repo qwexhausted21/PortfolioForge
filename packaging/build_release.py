@@ -12,14 +12,14 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v0.7.0-beta"
+VERSION = "v0.9.0-beta"
 RUNTIME = ("pywebview==6.2.1", "fastapi==0.111.0", "uvicorn==0.29.0",
            "PyGithub==2.1.1", "python-dotenv==1.0.1")
 FILES = (
     "app.py", "github_manager.py", "project_scan.py", "readme_generator.py", "changelog_generator.py",
-    "local_output.py", "project_templates.py", "update_checker.py",
+    "local_output.py", "project_templates.py", "update_checker.py", "merge_engine.py", "account_store.py",
     "README.md", "CHANGELOG.md", "templates/index.html", "static/icon.png",
-    "static/script.js", "static/style.css", "static/vendor/README.md",
+    "static/script.js", "static/style.css", "static/i18n.js", "static/vendor/README.md",
     "static/vendor/dompurify-3.5.0.LICENSE", "static/vendor/dompurify-3.5.0.LICENSE-MPL",
     "static/vendor/dompurify-3.5.0.purify.min.js", "static/vendor/marked-15.0.12.LICENSE.md",
     "static/vendor/marked-15.0.12.marked.umd.js",
@@ -32,7 +32,7 @@ SOURCE_FILES = FILES + (
     "Dockerfile.test", "tests/README.docker.md", "tests/build-test-image.sh",
     "tests/conftest.py", "tests/test_app.py", "tests/test_github_manager.py",
     "tests/test_project_scan.py", "tests/test_readme_generator.py", "tests/test_readme_preview.py",
-    "tests/test_changelog_generator.py", "tests/test_project_templates.py", "tests/test_update_checker.py",
+    "tests/test_changelog_generator.py", "tests/test_project_templates.py", "tests/test_update_checker.py", "tests/test_merge_engine.py",
     "packaging/bootstrap.go", "packaging/build_release.py", "packaging/install.py",
     "packaging/test_installer.py",
 )

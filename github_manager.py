@@ -35,12 +35,19 @@ from github import (
 )
 from project_scan import (ScanFailure, Report, MAX_FILES, _git as scan_git,
                           _safe_label, _secret_kind, open_project_entry, scan_project, scan_revision)
+import merge_engine
 
 logger = logging.getLogger("portfolioforge.github")
 
 
 class GitPushError(RuntimeError):
     """Безопасное сообщение об ошибке отправки для интерфейса."""
+
+
+class GitMergeBlocked(GitPushError):
+    def __init__(self, message, conflicts=None):
+        super().__init__(message)
+        self.conflicts = conflicts or []
 
 
 class PublicationCancelled(Exception):
@@ -104,6 +111,8 @@ def _safe_github_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 class GitHubManager:
     """Создаёт репозиторий на GitHub и отправляет в него проект из локальной папки."""
 
+    managed_account = False
+
     def __init__(self, env_path: str | Path = ".env", *, token: str | None = None) -> None:
         """Загружает токен из .env и инициализирует клиент PyGithub.
 
@@ -111,9 +120,14 @@ class GitHubManager:
             env_path: Путь к файлу .env относительно рабочей директории приложения.
         """
         self.env_path = Path(env_path).resolve()
-        load_dotenv(self.env_path)
-        self.token: str | None = token or os.getenv("GITHUB_TOKEN")
+        if token is None:
+            load_dotenv(self.env_path)
+        self.token: str | None = os.getenv("GITHUB_TOKEN") if token is None else token
+        # Older launchers copied this literal prompt from .env.example on first run.
+        if token is None and self.token == 'ghp_ваш_токен_здесь':
+            self.token = None
         self.github: Github | None = Github(self.token) if self.token else None
+        self.managed_account = False
         self.last_repo_url: str | None = None
         self.last_repo_full_name: str | None = None
 
@@ -173,6 +187,7 @@ class GitHubManager:
         description: str = "", tech_stack: str = "", demo_link: str = "",
         readme_content: str | None = None, update_if_exists: bool = False,
         force_push: bool = False, expected_remote_oid: str | None = None,
+        isolated_config: bool = False,
     ) -> dict[str, Any]:
         """Локальная проверка без подготовки снимка, записи или запросов GitHub."""
         errors: list[str] = []
@@ -217,14 +232,13 @@ class GitHubManager:
             errors.append("Git не найден. Установите Git и добавьте его в PATH.")
         elif branch_valid and not invalid_force:
             try:
-                result = self._run_git(
-                    folder if folder is not None else Path(__file__).resolve().parent,
-                    ["check-ref-format", "--branch", branch], lambda _message: None,
-                    check=False, timeout=5,
-                )
+                root = folder if folder is not None else Path(__file__).resolve().parent
+                args = ["check-ref-format", "--branch", branch]
+                result = (scan_git(root, args, allowed=(0, 1, 128), report=Report(), isolated_config=True)
+                          if isolated_config else self._run_git(root, args, lambda _message: None, check=False, timeout=5))
                 if result.returncode != 0:
                     errors.append("Git отклонил имя ветки. Проверьте формат имени ветки.")
-            except (OSError, subprocess.SubprocessError, UnicodeError):
+            except (OSError, subprocess.SubprocessError, UnicodeError, ScanFailure):
                 errors.append("Не удалось выполнить проверку Git. Проверьте установку Git.")
 
         if not description:
@@ -236,6 +250,7 @@ class GitHubManager:
         scan_errors, scan_warnings = scan_project(
             folder if shutil.which("git") is not None else None,
             (repo_name, branch, description, tech_stack, demo_link, readme_content),
+            **({"isolated_config": True} if isolated_config else {}),
         )
         errors.extend(scan_errors)
         warnings.extend(scan_warnings)
@@ -257,6 +272,8 @@ class GitHubManager:
         readme_content: str | None = None,
         before_remote_mutation: Callable[[], None] | None = None,
         review: dict | None = None,
+        auto_merge: dict | None = None,
+        repository: str | None = None,
     ) -> List[str]:
         """Создаёт репозиторий на GitHub и пушит в него код из папки.
 
@@ -309,11 +326,16 @@ class GitHubManager:
             remote_started = True
 
         try:
+            if auto_merge is not None and (review is None or force_push or not update_if_exists):
+                raise GitPushError("Автоматическое слияние требует подтверждённого просмотра существующей ветки.")
+            if auto_merge is not None:
+                merge_engine.source_root(folder_path, Report())
             check_cancelled()
             preflight = self.preflight(
                 repo_name, folder_path, branch, description=description,
                 readme_content=readme_content, update_if_exists=update_if_exists,
                 force_push=force_push, expected_remote_oid=expected_remote_oid,
+                **({"isolated_config": True} if auto_merge is not None else {}),
             )
             if not preflight["ok"]:
                 raise ValueError(" ".join(preflight["errors"]))
@@ -338,10 +360,19 @@ class GitHubManager:
             progress(10, f"Токен валиден. Пользователь: {user.login}")
             check_cancelled()
 
-            # Проверяем, не существует ли репозиторий уже
+            # Explicit existing target must never fall back to a same-named
+            # repository owned by the active user. Organization pushes require
+            # the already reviewed, exact-lease transport.
+            if repository is not None:
+                if (not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repository)
+                        or repository.split("/")[1].casefold() != repo_name.casefold()):
+                    raise GitPushError("Целевой репозиторий не совпадает с запросом.")
+                if repository.split("/")[0].casefold() != user.login.casefold() and review is None:
+                    raise GitPushError("Для репозитория другого владельца подтвердите просмотр изменений.")
+            lookup = (lambda: self._exact_repository(repository)) if repository is not None else (lambda: _safe_github_call(user.get_repo, repo_name))
             repo = None
             try:
-                repo = _safe_github_call(user.get_repo, repo_name)
+                repo = lookup()
                 log(f"Репозиторий '{repo.full_name}' уже найден.")
             except GithubException as exc:
                 if exc.status != 404:
@@ -349,6 +380,9 @@ class GitHubManager:
                 repo = None
 
             existing_repo = repo is not None
+            if repository is not None and not existing_repo:
+                raise GitPushError("Репозиторий больше не существует. Начните публикацию заново.")
+            expected_identity = self._review_target(user, repo_name, repo, repository) if repository is not None else None
             if not existing_repo and force_push:
                 raise ValueError("Репозиторий больше не существует. Начните публикацию заново.")
             if existing_repo and update_if_exists is not True:
@@ -360,7 +394,10 @@ class GitHubManager:
 
             progress(50, "Подготовка отдельной копии проекта...")
             snapshot_info = {} if review is not None else None
-            with self._publication_workspace(folder, readme_content, log, check_cancelled, snapshot_info=snapshot_info) as work:
+            workspace = (merge_engine.publication_workspace(folder, readme_content, snapshot_info)
+                         if auto_merge is not None else self._publication_workspace(
+                             folder, readme_content, log, check_cancelled, snapshot_info=snapshot_info))
+            with workspace as work:
                 check_cancelled()
                 safe_description = description.encode("ascii", errors="ignore").decode("ascii")
                 reviewed_oid = None
@@ -368,13 +405,14 @@ class GitHubManager:
                 if review is not None:
                     if force_push:
                         raise GitPushError("Для выбранных файлов принудительная отправка недоступна.")
-                    identity, repo_id, url = self._review_target(user, repo_name, repo)
-                    plan = self._review_plan(work, folder, snapshot_info, identity, repo_id, url, branch, check_cancelled)
+                    identity, repo_id, url = self._review_target(user, repo_name, repo, repository)
+                    plan = self._review_plan(work, folder, snapshot_info, identity, repo_id, url, branch, check_cancelled,
+                                             **({"auto_merge": auto_merge} if auto_merge is not None else {}))
                     if plan["stamp"] != review["stamp"]:
                         raise GitPushError("Проект или целевая ветка изменились. Повторите просмотр изменений.")
                     reviewed_oid = self._review_selection(work, plan, review["selected"], review.get("confirm_history") is True)
                     reviewed_target = plan["target"]
-                    self._require_safe_revision(work, reviewed_oid)
+                    self._require_safe_revision(work, reviewed_oid, **({"isolated_config": True} if auto_merge is not None else {}))
                     check_cancelled()
                 if not existing_repo:
                     begin_remote()
@@ -388,14 +426,22 @@ class GitHubManager:
                 check_cancelled()
                 progress(90, f"Отправка кода на GitHub (ветка {branch})...")
                 if reviewed_oid is not None:
-                    confirmed_repo = user.get_repo(repo_name)
-                    current_identity, current_id, reviewed_url = self._review_target(user, repo_name, confirmed_repo)
+                    confirmed_repo = self._exact_repository(repository) if repository else user.get_repo(repo_name)
+                    current_identity, current_id, reviewed_url = self._review_target(user, repo_name, confirmed_repo, repository)
                     if current_identity != identity or current_id != (repo_id if existing_repo else repo.id):
                         raise GitPushError("Репозиторий изменился. Повторите просмотр.")
                     self._push_reviewed(work, reviewed_url, branch, reviewed_oid, reviewed_target, check_cancelled, begin_remote)
                 else:
+                    push_url = repo.clone_url
+                    if expected_identity is not None or self.managed_account:
+                        confirmed_repo = self._exact_repository(repository) if repository else user.get_repo(repo_name)
+                        confirmed_identity = self._review_target(user, repo_name, confirmed_repo, repository)
+                        initial_identity = expected_identity or self._review_target(user, repo_name, repo, repository)
+                        if confirmed_identity != initial_identity:
+                            raise GitPushError("Репозиторий изменился. Повторите просмотр.")
+                        push_url = confirmed_identity[2]
                     self._push_snapshot(
-                        work, repo.clone_url, branch, existing_repo,
+                        work, push_url, branch, existing_repo,
                         expected_remote_oid if force_push else None,
                         hashlib.sha256(os.fsencode(os.path.normcase(str(folder)))).hexdigest(),
                         log, check_cancelled, begin_remote,
@@ -405,14 +451,15 @@ class GitHubManager:
                 # until its final content gate and push have succeeded.
                 if existing_repo and description:
                     try:
-                        if review is None:
+                        if review is None and expected_identity is None and not self.managed_account:
                             _safe_github_call(repo.edit, description=safe_description)
                         else:
-                            confirmed = user.get_repo(repo_name)
-                            confirmed_identity, confirmed_id, _ = self._review_target(user, repo_name, confirmed)
-                            if confirmed_identity != identity or confirmed_id != repo_id:
+                            confirmed = self._exact_repository(repository) if repository else user.get_repo(repo_name)
+                            confirmed_identity, confirmed_id, _ = self._review_target(user, repo_name, confirmed, repository)
+                            prior_identity, prior_id = (identity, repo_id) if review is not None else (expected_identity or self._review_target(user, repo_name, repo, repository))[:2]
+                            if confirmed_identity != prior_identity or confirmed_id != prior_id:
                                 raise GitPushError("Репозиторий изменился.")
-                            self._write_repository_settings(identity, "PATCH", {"description": safe_description})
+                            self._write_repository_settings(prior_identity, "PATCH", {"description": safe_description})
                     except (GithubException, RepositorySettingsError, GitPushError, OSError):
                         log("Не удалось обновить описание репозитория.")
 
@@ -426,6 +473,9 @@ class GitHubManager:
             self.publication_cancelled = True
             log("Публикация отменена пользователем.")
             return logs
+
+        except merge_engine.MergeError as exc:
+            raise GitPushError(str(exc)) from None
 
         except (OSError, subprocess.SubprocessError, UnicodeError):
             # Raw filesystem/Git diagnostics may include names or filter output
@@ -585,8 +635,8 @@ class GitHubManager:
             raise GitPushError("Не удалось безопасно скопировать файл проекта. Проверьте ссылки и права доступа.") from None
 
     @staticmethod
-    def _require_safe_revision(work: Path, revision: str) -> None:
-        errors, _warnings = scan_revision(work, revision)
+    def _require_safe_revision(work: Path, revision: str, *, isolated_config=False) -> None:
+        errors, _warnings = scan_revision(work, revision, **({"isolated_config": True} if isolated_config else {}))
         if errors:
             raise GitPushError("Проверка содержимого снимка не пройдена. " + " ".join(errors))
 
@@ -595,7 +645,7 @@ class GitHubManager:
         ref = f"refs/heads/{branch}"
         push_args = ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no"]
         marker = f"PortfolioForge checkpoint {source_key}"
-        target = self._remote_tip(work, url, ref, quiet) if existing_repo and not expected_oid else None
+        target = self._remote_tip(work, url, ref, quiet, **({"reviewed": True} if self.managed_account else {})) if existing_repo and not expected_oid else None
         if expected_oid:
             push_args.append(f"--force-with-lease={ref}:{expected_oid}")
         check_cancelled()
@@ -606,14 +656,15 @@ class GitHubManager:
             publish_oid = self._commit_tree(work, f"{snapshot}^{{tree}}", [snapshot], marker, quiet)
         # A remote branch can disappear after fetch; an ordinary push may then
         # recreate it. Check all reachable ancestors, including fetched ones.
-        self._require_safe_revision(work, publish_oid)
+        self._require_safe_revision(work, publish_oid, **({"isolated_config": True} if self.managed_account else {}))
         check_cancelled()
         if before_remote_mutation is not None:
             before_remote_mutation()
         try:
             # Remote Git errors may echo content or paths. Return a fixed
             # diagnostic with the exit code rather than raw server output.
-            self._run_git(work, [*push_args, "--", url, f"{publish_oid}:{ref}"], lambda _message: None).check_returncode()
+            transport = self._run_review_git if self.managed_account else self._run_git
+            transport(work, [*push_args, "--", url, f"{publish_oid}:{ref}"], lambda _message: None).check_returncode()
         except subprocess.TimeoutExpired as exc:
             raise GitPushError(
                 "Git не подтвердил отправку: истекло время ожидания. Проверьте удалённую ветку перед повтором."
@@ -637,7 +688,8 @@ class GitHubManager:
         run(work, [
             "fetch", "--no-tags", "--no-recurse-submodules", "--", url, f"{ref}:{fetched_ref}",
         ], log).check_returncode()
-        fetched_oid = self._git_oid(work, ["rev-parse", "--verify", f"{fetched_ref}^{{commit}}"], log)
+        fetched_oid = (merge_engine.oid(work, ["rev-parse", "--verify", f"{fetched_ref}^{{commit}}"], Report())
+                       if reviewed else self._git_oid(work, ["rev-parse", "--verify", f"{fetched_ref}^{{commit}}"], log))
         if fetched_oid != oid:
             raise GitPushError("Удалённая ветка изменилась при загрузке. Проверьте её перед повтором.")
         return fetched_oid
@@ -723,11 +775,11 @@ class GitHubManager:
         return self._commit_tree(work, "HEAD^{tree}", [target, snapshot], marker, log)
 
     @staticmethod
-    def _review_target(user, repo_name, repo):
+    def _review_target(user, repo_name, repo, repository=None):
         if not isinstance(user.login, str):
             raise GitPushError("Не удалось подтвердить владельца репозитория.")
-        identity = f"{user.login}/{repo_name}".casefold()
-        if (not re.fullmatch(r"[a-z0-9-]{1,39}/[a-z0-9_.-]{1,100}", identity)
+        identity = (repository if repository is not None else f"{user.login}/{repo_name}").casefold()
+        if (identity.split("/")[-1] != repo_name.casefold() or not re.fullmatch(r"[a-z0-9-]{1,39}/[a-z0-9_.-]{1,100}", identity)
                 or repo_name in {".", ".."}):
             raise GitPushError("Не удалось подтвердить владельца и имя репозитория.")
         if repo is None:
@@ -740,10 +792,10 @@ class GitHubManager:
         return identity, repo.id, url
 
     @staticmethod
-    def _review_tree(work, revision, report):
+    def _review_tree(work, revision, report, *, isolated_config=False):
         if revision is None:
             return {}
-        raw = scan_git(work, ["ls-tree", "-r", "-z", "-l", "--full-tree", revision], report=report).stdout
+        raw = scan_git(work, ["ls-tree", "-r", "-z", "-l", "--full-tree", revision], report=report, isolated_config=isolated_config).stdout
         entries = {}
         for line in raw.split(b"\0"):
             if not line:
@@ -768,65 +820,86 @@ class GitHubManager:
     def _review_file_id(path):
         return hashlib.sha256(path).hexdigest()
 
-    def _review_plan(self, work, source, info, identity, repo_id, url, branch, check_cancelled):
+    def _review_plan(self, work, source, info, identity, repo_id, url, branch, check_cancelled, *, auto_merge=None):
         quiet = lambda _message: None
         target = self._remote_tip(work, url, f"refs/heads/{branch}", quiet, reviewed=True) if url else None
         check_cancelled()
-        snapshot = self._git_oid(work, ["rev-parse", "--verify", "HEAD^{commit}"], quiet)
+        isolated = auto_merge is not None
+        read_oid = (lambda args: merge_engine.oid(work, args, Report())) if isolated else (lambda args: self._git_oid(work, args, quiet))
+        snapshot = read_oid(["rev-parse", "--verify", "HEAD^{commit}"])
         marker = "PortfolioForge checkpoint " + hashlib.sha256(os.fsencode(os.path.normcase(str(source)))).hexdigest()
         base = None
         candidate = snapshot
-        if target:
+        conflicts = []
+        if auto_merge is not None:
+            if not target:
+                raise GitPushError("Автоматическое слияние требует существующей целевой ветки GitHub.")
+            merge_engine.require_safe(work, target)
+            report = Report()
+            base = merge_engine.publication_base(work, target, info["head"], marker, auto_merge["allow_unrelated"], report)
+            merged = merge_engine.merge_plan(work, base, snapshot, target, auto_merge["policy"], report)
+            conflicts = merged["conflicts"]
+            if merged["tree"] is None:
+                raise GitMergeBlocked("Остались неразрешимые конфликты. Измените стратегию или исходные проекты.", conflicts)
+            candidate = target if snapshot == target else merge_engine.commit_tree(
+                work, merged["tree"], [target, snapshot], marker, report)
+            merge_engine.require_safe(work, candidate)
+        elif target:
             base_info = self._integration_base(work, target, snapshot, marker, quiet)
             base = base_info[0]
             candidate = self._integrate_snapshot(work, target, snapshot, marker, quiet, check_cancelled, base_info=base_info)
         # Check all reachable data before revealing any filenames or diff text.
-        self._require_safe_revision(work, candidate)
+        self._require_safe_revision(work, candidate, **({"isolated_config": True} if isolated else {}))
         check_cancelled()
         report = Report()
-        snapshot_tree = self._git_oid(work, ["rev-parse", "--verify", f"{snapshot}^{{tree}}"], quiet)
-        candidate_tree = self._git_oid(work, ["rev-parse", "--verify", f"{candidate}^{{tree}}"], quiet)
+        snapshot_tree = read_oid(["rev-parse", "--verify", f"{snapshot}^{{tree}}"])
+        candidate_tree = read_oid(["rev-parse", "--verify", f"{candidate}^{{tree}}"])
         if target:
-            target_tree = self._git_oid(work, ["rev-parse", "--verify", f"{target}^{{tree}}"], quiet)
+            target_tree = read_oid(["rev-parse", "--verify", f"{target}^{{tree}}"])
         else:
             target_tree = scan_git(work, ["mktree"], data=b"", report=report).stdout.strip().decode("ascii")
             if not is_git_oid(target_tree):
                 raise ScanFailure
-        before = self._review_tree(work, target_tree, report)
-        after = self._review_tree(work, candidate_tree, report)
-        local = self._review_tree(work, snapshot_tree, report)
-        baseline = self._review_tree(work, base, report)
+        before = self._review_tree(work, target_tree, report, isolated_config=isolated)
+        after = self._review_tree(work, candidate_tree, report, isolated_config=isolated)
+        local = self._review_tree(work, snapshot_tree, report, isolated_config=isolated)
+        baseline = self._review_tree(work, base, report, isolated_config=isolated)
         changed = self._review_changed(before, after)
         if len(changed) > MAX_FILES:
             raise ScanFailure
         head = info["head"]
         # Partial publication may not transmit unreviewed local commits.
         history_safe = head is None or bool(target and scan_git(
-            work, ["merge-base", "--is-ancestor", head, target], allowed=(0, 1), report=report
+            work, ["merge-base", "--is-ancestor", head, target], allowed=(0, 1), report=report, isolated_config=isolated
         ).returncode == 0)
         # A merge may transform a path or incorporate a remote-only change.
         # In that case do not claim that a per-file selection is reproducible.
         partial = (history_safe and self._review_changed(baseline, local) == changed
                    and all(local.get(path) == after.get(path) for path in changed))
         history_transfer = not history_safe or bool(target and candidate != target and snapshot_tree != candidate_tree)
+        if auto_merge is not None:
+            partial = False
+            history_transfer = True
         stamp = hashlib.sha256(json.dumps({
             "identity": identity, "repository_id": repo_id, "branch": branch,
             "target": target, "head": head, "base": base,
             "snapshot_tree": snapshot_tree, "candidate_tree": candidate_tree,
             "partial": partial, "history_transfer": history_transfer,
+            "auto_merge": auto_merge, "conflicts": conflicts,
         }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         return {"stamp": stamp, "identity": identity, "target": target,
                 "target_tree": target_tree, "candidate_tree": candidate_tree,
                 "snapshot": snapshot, "candidate": candidate, "marker": marker, "base": base,
                 "before": before, "after": after, "local": local, "baseline": baseline,
-                "changed": changed, "partial": partial, "history_transfer": history_transfer}
+                "changed": changed, "partial": partial, "history_transfer": history_transfer,
+                "conflicts": conflicts, "isolated": isolated}
 
     def _review_diff(self, work, plan):
         report = Report()
         before, after = plan["before"], plan["after"]
         old, new = plan["target_tree"], plan["candidate_tree"]
         common = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
-        raw = scan_git(work, [*common, "--numstat", "-z", old, new, "--"], report=report).stdout
+        raw = scan_git(work, [*common, "--numstat", "-z", old, new, "--"], report=report, isolated_config=plan.get("isolated", False)).stdout
         binary = {}
         for line in raw.split(b"\0"):
             if not line:
@@ -851,7 +924,7 @@ class GitHubManager:
                 try:
                     output = scan_git(work, ["--literal-pathspecs", *common, "--unified=3",
                                             old, new, "--", os.fsdecode(path)],
-                                      limit=min(64 * 1024, remaining), report=report).stdout
+                                      limit=min(64 * 1024, remaining), report=report, isolated_config=plan.get("isolated", False)).stdout
                     if not _secret_kind(output):
                         patch = output.decode("utf-8", errors="strict")
                         remaining -= len(output)
@@ -863,28 +936,37 @@ class GitHubManager:
                             "binary": is_binary, "diff": patch})
         return entries
 
-    def preview_publication(self, repo_name, folder_path, branch, *, readme_content, update_if_exists):
+    def preview_publication(self, repo_name, folder_path, branch, *, readme_content, update_if_exists, auto_merge=None, repository=None):
         if not self.github:
             raise GitPushError("Токен GitHub не задан.")
         user = self.github.get_user()
         try:
-            repo = user.get_repo(repo_name)
+            repo = self._exact_repository(repository) if repository is not None else user.get_repo(repo_name)
         except GithubException as exc:
             if exc.status != 404:
                 raise
             repo = None
+        if repository is not None and repo is None:
+            raise GitPushError("Репозиторий больше не существует. Начните публикацию заново.")
         if repo is not None and not update_if_exists:
             raise GitPushError("Разрешите обновление существующего репозитория.")
-        identity, repo_id, url = self._review_target(user, repo_name, repo)
+        identity, repo_id, url = self._review_target(user, repo_name, repo, repository)
         source = Path(folder_path).resolve(strict=True)
         quiet = lambda _message: None
         info = {}
         try:
-            with self._publication_workspace(source, readme_content, quiet, lambda: None, snapshot_info=info) as work:
-                plan = self._review_plan(work, source, info, identity, repo_id, url, branch, lambda: None)
+            workspace = (merge_engine.publication_workspace(source, readme_content, info)
+                         if auto_merge is not None else self._publication_workspace(
+                             source, readme_content, quiet, lambda: None, snapshot_info=info))
+            with workspace as work:
+                plan = self._review_plan(work, source, info, identity, repo_id, url, branch, lambda: None,
+                                         **({"auto_merge": auto_merge} if auto_merge is not None else {}))
                 return {"stamp": plan["stamp"], "repository": identity, "target": plan["target"],
                         "partial_allowed": plan["partial"], "history_transfer": plan["history_transfer"],
-                        "files": self._review_diff(work, plan)}
+                        "files": self._review_diff(work, plan),
+                        **({"merge_conflicts": plan["conflicts"], "merge_base": plan["base"]} if auto_merge is not None else {})}
+        except merge_engine.MergeError as exc:
+            raise GitMergeBlocked(str(exc), exc.conflicts) from None
         except (ScanFailure, UnicodeError, OSError, subprocess.SubprocessError):
             raise GitPushError("Не удалось безопасно построить просмотр изменений.") from None
 
@@ -935,7 +1017,7 @@ class GitHubManager:
     def _push_reviewed(self, work, url, branch, oid, target, check_cancelled, before_remote_mutation):
         ref = f"refs/heads/{branch}"
         if target and scan_git(work, ["merge-base", "--is-ancestor", target, oid],
-                               allowed=(0, 1), report=Report()).returncode != 0:
+                               allowed=(0, 1), report=Report(), isolated_config=True).returncode != 0:
             raise GitPushError("Выборочная отправка не является fast-forward. Публикация заблокирована.")
         check_cancelled()
         before_remote_mutation()
@@ -982,6 +1064,294 @@ class GitHubManager:
         return subprocess.run(cmd, cwd=str(folder), capture_output=True, text=True, check=check,
                               timeout=timeout, env=env,
                               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+
+    def _profile_api(self, method, path, payload=None, *, missing=False, array=False):
+        """Fixed GitHub API host; one request, bounded response, no redirects."""
+        if not self.token:
+            raise RepositorySettingsError("Подключите GitHub через токен.", 400)
+        connection = http.client.HTTPSConnection("api.github.com", timeout=20)
+        try:
+            connection.request(method, path, body=None if payload is None else
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={
+                    "Authorization": "Bearer " + self.token,
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "PortfolioForge",
+                })
+            response = connection.getresponse()
+            try:
+                if missing and response.status == 404:
+                    return None
+                if response.status not in ((200, 201) if method == "PUT" else (200,)):
+                    if method == "GET" and path == "/user":
+                        reasons = {
+                            401: "GitHub отклонил токен (401). Проверьте срок действия и не отозван ли токен.",
+                            403: "GitHub запретил доступ (403). Проверьте ограничения аккаунта и лимит запросов.",
+                            429: "Превышен лимит запросов GitHub (429). Повторите позже.",
+                        }
+                        if response.status in reasons:
+                            raise RepositorySettingsError(reasons[response.status], response.status)
+                        if 500 <= response.status < 600:
+                            raise RepositorySettingsError("GitHub временно недоступен. Повторите позже.", 502)
+                    status = response.status if response.status in (401, 403, 404, 409, 422) else 502
+                    raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", status)
+                raw = response.read(2 * 1024 * 1024 + 1)
+                if len(raw) > 2 * 1024 * 1024:
+                    raise RepositorySettingsError("Ответ GitHub превышает допустимый размер.", 502)
+                result = json.loads(raw)
+                if not isinstance(result, list if array else dict):
+                    raise ValueError
+                return result
+            finally:
+                response.close()
+        except RepositorySettingsError:
+            raise
+        except OSError:
+            if method == "GET" and path == "/user":
+                raise RepositorySettingsError("Не удалось подключиться к api.github.com. Проверьте сеть и настройки прокси.", 502) from None
+            raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", 502) from None
+        except (ValueError, UnicodeError, http.client.HTTPException):
+            raise RepositorySettingsError("GitHub не подтвердил операцию. Обновите данные перед повтором.", 502) from None
+        finally:
+            connection.close()
+
+    def profile_account(self):
+        raw = self._profile_api("GET", "/user")
+        login, account_id = raw.get("login"), raw.get("id")
+        if (not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
+                or type(account_id) is not int or not 0 < account_id <= 9007199254740991):
+            raise RepositorySettingsError("Не удалось подтвердить аккаунт.", 502)
+        result = {"login": login, "id": account_id, "url": "https://github.com/" + login}
+        for key in ("name", "bio", "company", "location", "blog", "twitter_username", "created_at"):
+            value = raw.get(key)
+            result[key] = value[:2048] if isinstance(value, str) else None
+        for key in ("public_repos", "public_gists", "followers", "following"):
+            value = raw.get(key)
+            result[key] = value if type(value) is int and 0 <= value <= 9007199254740991 else None
+        return result
+
+    def profile_readme(self):
+        """Resolve only the authenticated user's own public login/login repository."""
+        from urllib.parse import quote
+        account = self.profile_account()
+        login = account["login"]
+        full_name = login + "/" + login
+        prefix = "/repos/" + full_name
+        repo = self._profile_api("GET", prefix, missing=True)
+        if repo is None:
+            raise RepositorySettingsError("Профильный репозиторий не найден. Создайте публичный репозиторий " + full_name + " на GitHub.", 404)
+        branch, repo_id = repo.get("default_branch"), repo.get("id")
+        owner = repo.get("owner")
+        if (not isinstance(repo.get("full_name"), str) or repo["full_name"].casefold() != full_name.casefold()
+                or not isinstance(owner, dict) or type(owner.get("id")) is not int or owner["id"] != account["id"]
+                or repo.get("private") is not False or repo.get("archived") is not False
+                or type(repo_id) is not int or not 0 < repo_id <= 9007199254740991
+                or not isinstance(branch, str) or not branch or len(branch) > 255
+                or any(ord(c) < 32 or ord(c) == 127 for c in branch)):
+            raise RepositorySettingsError("Нужен собственный публичный незархивированный профильный репозиторий.", 409)
+        ref = self._profile_api("GET", prefix + "/branches/" + quote(branch, safe=""))
+        commit = ref.get("commit", {})
+        head = commit.get("sha")
+        tree = commit.get("commit", {}).get("tree", {}).get("sha")
+        if ref.get("name") != branch or not is_git_oid(head) or not is_git_oid(tree):
+            raise RepositorySettingsError("Не удалось подтвердить ветку профиля.", 409)
+        listing = self._profile_api("GET", prefix + "/git/trees/" + tree)
+        if listing.get("sha") != tree or listing.get("truncated") is not False or not isinstance(listing.get("tree"), list):
+            raise RepositorySettingsError("Не удалось проверить дерево профиля.", 409)
+        entries = [item for item in listing["tree"] if isinstance(item, dict) and
+                   isinstance(item.get("path"), str) and item["path"].casefold() == "readme.md"]
+        sha, content = None, ""
+        if entries:
+            if len(entries) != 1 or entries[0]["path"] != "README.md":
+                raise RepositorySettingsError("Нужен файл с точным именем README.md.", 409)
+            entry = entries[0]
+            sha = entry.get("sha")
+            if entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755") or not is_git_oid(sha):
+                raise RepositorySettingsError("README.md должен быть обычным файлом, не ссылкой.", 409)
+            file = self._profile_api("GET", prefix + "/contents/README.md?ref=" + head)
+            if (file.get("sha") != sha or file.get("type") != "file" or file.get("path") != "README.md"
+                    or file.get("encoding") != "base64" or type(file.get("size")) is not int
+                    or not 0 <= file["size"] <= 262144 or not isinstance(file.get("content"), str)):
+                raise RepositorySettingsError("README.md должен быть UTF-8 файлом до 256 КиБ.", 409)
+            try:
+                raw = base64.b64decode(file["content"].replace("\n", ""), validate=True)
+                if len(raw) != file["size"] or len(raw) > 262144:
+                    raise ValueError
+                # Check that bytes correspond to the confirmed Git blob.
+                h = hashlib.sha1 if len(sha) == 40 else hashlib.sha256
+                if h(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest() != sha:
+                    raise ValueError
+                content = raw.decode("utf-8", "strict")
+            except (ValueError, UnicodeError):
+                raise RepositorySettingsError("Не удалось подтвердить содержимое README.md.", 409) from None
+        identity = {"account_id": account["id"], "login": login, "repo_id": repo_id,
+                    "branch": branch, "head": head, "sha": sha}
+        return identity, content
+
+    def save_profile_readme(self, expected, content):
+        current, original = self.profile_readme()
+        if current != expected:
+            raise RepositorySettingsError("Аккаунт, ветка или README изменились. Загрузите файл заново.", 409)
+        if original == content:
+            return False
+        raw = content.encode("utf-8")
+        payload = {"message": "Update profile README", "branch": current["branch"],
+                   "content": base64.b64encode(raw).decode("ascii")}
+        if current["sha"] is not None:
+            payload["sha"] = current["sha"]
+        login = current["login"]
+        result = self._profile_api("PUT", "/repos/" + login + "/" + login + "/contents/README.md", payload)
+        file = result.get("content")
+        if not isinstance(file, dict) or file.get("path") != "README.md" or not is_git_oid(file.get("sha")):
+            raise RepositorySettingsError("Сохранение не подтверждено. Обновите README перед повтором.", 502)
+        sha = file["sha"]
+        digest = hashlib.sha1 if len(sha) == 40 else hashlib.sha256
+        if digest(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest() != sha:
+            raise RepositorySettingsError("Сохранение не подтверждено. Обновите README перед повтором.", 502)
+        return True
+
+    def browse_repositories(self, page=1):
+        """One bounded page, fixed GitHub API and no untrusted URLs."""
+        listing = self._profile_api("GET", f"/user/repos?per_page=50&page={page}&sort=updated", array=True)
+        if len(listing) > 50:
+            raise RepositorySettingsError("Ответ списка репозиториев слишком большой.", 502)
+        result = []
+        for repo in listing:
+            if not isinstance(repo, dict):
+                continue
+            name = repo.get("full_name")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", name) or name.split("/")[1] in (".", ".."):
+                continue
+            description = repo.get("description")
+            result.append({"name": name.split("/")[1], "full_name": name,
+                           "url": "https://github.com/" + name,
+                           "description": description[:350] if isinstance(description, str) else "",
+                           "private": repo.get("private") is True})
+        return {"repos": result, "more": len(listing) == 50}
+
+    def browse_repository(self, full_name, branch="", path="", view="files"):
+        """Read a branch snapshot through GitHub REST. Text only; never fetch URLs from responses."""
+        from urllib.parse import quote
+        prefix = "/repos/" + full_name
+        repo = self._profile_api("GET", prefix)
+        name = repo.get("full_name")
+        repo_id = repo.get("id")
+        default = repo.get("default_branch")
+        if (not isinstance(name, str) or name.casefold() != full_name.casefold()
+                or type(repo_id) is not int or repo_id <= 0
+                or not isinstance(default, str) or not default or len(default) > 255):
+            raise RepositorySettingsError("Не удалось подтвердить репозиторий.", 409)
+        # Read current branch by exact name, not a mutable contents URL.
+        selected = branch or default
+        branches = self._profile_api("GET", prefix + "/branches?per_page=50", array=True)
+        if len(branches) > 50:
+            raise RepositorySettingsError("Список веток слишком большой.", 502)
+        names = [item["name"] for item in branches if isinstance(item, dict) and
+                 isinstance(item.get("name"), str) and 0 < len(item["name"]) <= 255]
+        ref = self._profile_api("GET", prefix + "/branches/" + quote(selected, safe=""), missing=True)
+        result = {"repo": {"id": repo_id, "full_name": name, "name": name.split("/")[1],
+                           "description": repo["description"][:350] if isinstance(repo.get("description"), str) else "",
+                           "private": repo.get("private") is True,
+                           "visibility": repo.get("visibility") if repo.get("visibility") in ("private", "public", "internal") else None,
+                           "language": repo["language"][:100] if isinstance(repo.get("language"), str) else None,
+                           "homepage": repo["homepage"][:2048] if isinstance(repo.get("homepage"), str) else ""},
+                  "branch": selected, "branches": list(dict.fromkeys([default, selected, *names])),
+                  "branches_limited": len(branches) == 50, "view": view, "path": path, "head": None,
+                  "items": [], "text": None, "limited": False}
+        if view == "releases":
+            releases = self._profile_api("GET", prefix + "/releases?per_page=50", array=True)
+            result["limited"] = len(releases) >= 50
+            for item in releases[:50]:
+                if isinstance(item, dict) and isinstance(item.get("tag_name"), str):
+                    result["items"].append({"tag": item["tag_name"][:255],
+                        "title": item["name"][:350] if isinstance(item.get("name"), str) else "",
+                        "published": item["published_at"][:40] if isinstance(item.get("published_at"), str) else None,
+                        "draft": item.get("draft") is True, "prerelease": item.get("prerelease") is True})
+            # Empty repositories can still be browsed for their releases.
+            if ref is None:
+                return result
+        if ref is None:
+            if branch or branches:
+                raise RepositorySettingsError("Ветка не найдена.", 404)
+            return result
+        commit = ref.get("commit")
+        detail = commit.get("commit") if isinstance(commit, dict) else None
+        tree = detail.get("tree") if isinstance(detail, dict) else None
+        head = commit.get("sha") if isinstance(commit, dict) else None
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        if ref.get("name") != selected or not is_git_oid(head) or not is_git_oid(tree_sha):
+            raise RepositorySettingsError("Не удалось подтвердить снимок ветки.", 409)
+        result["head"] = head
+        if view == "releases":
+            return result
+        if view == "commits":
+            commits = self._profile_api("GET", prefix + "/commits?per_page=50&sha=" + head, array=True)
+            result["limited"] = len(commits) >= 50
+            for item in commits[:50]:
+                detail = item.get("commit") if isinstance(item, dict) else None
+                if not isinstance(detail, dict) or not is_git_oid(item.get("sha")):
+                    continue
+                message = detail.get("message")
+                author = detail.get("author")
+                result["items"].append({"sha": item["sha"], "title": message[:350] if isinstance(message, str) else "",
+                    "author": author["name"][:100] if isinstance(author, dict) and isinstance(author.get("name"), str) else None})
+            return result
+
+        def entries(oid):
+            listing = self._profile_api("GET", prefix + "/git/trees/" + oid)
+            if listing.get("sha") != oid or listing.get("truncated") is not False or not isinstance(listing.get("tree"), list):
+                raise RepositorySettingsError("Дерево репозитория не удалось подтвердить.", 409)
+            if len(listing["tree"]) > 1000:
+                raise RepositorySettingsError("Каталог содержит слишком много элементов.", 409)
+            found = []
+            seen = set()
+            for item in listing["tree"]:
+                if not isinstance(item, dict):
+                    raise RepositorySettingsError("Некорректное дерево Git.", 409)
+                filename = item.get("path")
+                if (not isinstance(filename, str) or not filename or len(filename) > 255 or
+                        filename in (".", "..") or "/" in filename or "\\" in filename or
+                        any(ord(ch) < 32 or ord(ch) == 127 for ch in filename) or filename in seen or
+                        not is_git_oid(item.get("sha"))):
+                    raise RepositorySettingsError("Некорректное дерево Git.", 409)
+                seen.add(filename)
+                mode = item.get("mode")
+                kind = ("dir" if item.get("type") == "tree" and mode == "040000" else
+                        "file" if item.get("type") == "blob" and mode in ("100644", "100755") else "unsupported")
+                size = item.get("size")
+                found.append({"name": filename, "kind": kind, "sha": item["sha"],
+                              "size": size if type(size) is int and size >= 0 else None})
+            return found
+
+        items = entries(tree_sha)
+        parts = path.split("/") if path else []
+        for index, part in enumerate(parts):
+            entry = next((item for item in items if item["name"] == part), None)
+            if entry is None:
+                raise RepositorySettingsError("Путь не найден в выбранной ветке.", 404)
+            if entry["kind"] == "dir":
+                items = entries(entry["sha"])
+                continue
+            if index != len(parts)-1 or entry["kind"] != "file":
+                raise RepositorySettingsError("Ссылки, подмодули и специальные файлы не открываются.", 409)
+            if entry["size"] is None or entry["size"] > 262144:
+                raise RepositorySettingsError("Предпросмотр доступен для файлов до 256 КиБ.", 409)
+            blob = self._profile_api("GET", prefix + "/git/blobs/" + entry["sha"])
+            try:
+                if (blob.get("sha") != entry["sha"] or blob.get("encoding") != "base64" or
+                        type(blob.get("size")) is not int or blob["size"] != entry["size"] or not isinstance(blob.get("content"), str)):
+                    raise ValueError
+                raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
+                digest = hashlib.sha1 if len(entry["sha"]) == 40 else hashlib.sha256
+                if len(raw) != entry["size"] or digest(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() != entry["sha"] or b"\0" in raw:
+                    raise ValueError
+                result["text"] = raw.decode("utf-8", "strict")
+            except (ValueError, UnicodeError):
+                raise RepositorySettingsError("Предпросмотр доступен только для подтверждённого UTF-8 файла.", 409) from None
+            return result
+        result["items"] = sorted(items, key=lambda x: (x["kind"] != "dir", x["name"].casefold()))
+        return result
 
     def _exact_repository(self, full_name: str):
         repo = self.github.get_repo(full_name)
@@ -1203,11 +1573,11 @@ class GitHubManager:
                 raise ReleaseConflictError("GitHub отклонил создание релиза. Проверьте существующий тег и релиз; повторная отправка не выполнена.") from None
             return False, "GitHub не подтвердил создание релиза. Тег мог быть создан; проверьте список тегов и релизов перед повтором."
 
-    def list_publication_branches(self, name: str) -> list[str]:
+    def list_publication_branches(self, name: str, *, repository=None) -> list[str]:
         """List branches of the same authenticated owner's repository as publish."""
         user = self.github.get_user()
         try:
-            repo = user.get_repo(name)
+            repo = self._exact_repository(repository) if repository is not None else user.get_repo(name)
         except GithubException as exc:
             if exc.status == 404:
                 return []
@@ -1407,8 +1777,8 @@ class GitHubManager:
         except GithubException:
             return False, "Удаление не подтверждено. Обновите список файлов."
 
-    @staticmethod
     def _run_git(
+        self,
         folder: Path,
         args: List[str],
         log,
@@ -1431,7 +1801,10 @@ class GitHubManager:
             "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_PREFIX",
             "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
         }
-        env = {key: value for key, value in os.environ.items() if key.upper() not in local_env}
+        env = {key: value for key, value in os.environ.items() if key.upper() not in local_env | {"GITHUB_TOKEN", "GH_TOKEN"}}
+        if self.managed_account:
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull)
         nul_output = args[0] == "ls-files" and "-z" in args
         # На Windows скрываем консольное окно git, иначе оно мигает при каждой команде.
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0

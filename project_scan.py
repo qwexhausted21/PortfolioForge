@@ -279,10 +279,10 @@ def _path_list(output: bytes) -> set[Path]:
     return {_relative(raw) for raw in output.split(b"\0") if raw}
 
 
-def _candidates(source: Path, is_repo: bool, report: Report) -> tuple[set[Path], set[Path]]:
+def _candidates(source: Path, is_repo: bool, report: Report, *, isolated_config=False) -> tuple[set[Path], set[Path]]:
     if is_repo:
-        tracked = _path_list(_git(source, ["ls-files", "-z", "--cached"], report=report).stdout)
-        untracked = _path_list(_git(source, ["ls-files", "-z", "--others", "--exclude-standard"], report=report).stdout)
+        tracked = _path_list(_git(source, ["ls-files", "-z", "--cached"], report=report, isolated_config=isolated_config).stdout)
+        untracked = _path_list(_git(source, ["ls-files", "-z", "--others", "--exclude-standard"], report=report, isolated_config=isolated_config).stdout)
         return tracked, untracked
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root.is_relative_to(source):
@@ -291,9 +291,9 @@ def _candidates(source: Path, is_repo: bool, report: Report) -> tuple[set[Path],
     # No git init, index or lock file is created in the user's directory.
     with tempfile.TemporaryDirectory(prefix="portfolioforge-scan-", dir=temp_root) as directory:
         repo = Path(directory)
-        _git(repo, ["init", "--bare", "--template="], report=report)
+        _git(repo, ["init", "--bare", "--template="], report=report, isolated_config=isolated_config)
         prefix = [f"--git-dir={repo}", f"--work-tree={source}"]
-        output = _git(source, [*prefix, "ls-files", "-z", "--others", "--exclude-standard"], report=report).stdout
+        output = _git(source, [*prefix, "ls-files", "-z", "--others", "--exclude-standard"], report=report, isolated_config=isolated_config).stdout
         return set(), _path_list(output)
 
 
@@ -426,12 +426,13 @@ def _tree_names(data: bytes, hash_size: int, report: Report, oid: bytes) -> None
         pos = end + 1 + hash_size
 
 
-def _batch_objects(root: Path, items: list[tuple[bytes, bytes, int]], report: Report) -> None:
+def _batch_objects(root: Path, items: list[tuple[bytes, bytes, int]], report: Report, *, isolated_config=False) -> None:
     if not items:
         return
     payload = b"".join(oid + b"\n" for oid, _, _ in items)
     bound = sum(size + 128 for _, _, size in items)
-    raw = _git(root, ["cat-file", "--batch"], data=payload, limit=bound, report=report).stdout
+    raw = _git(root, ["cat-file", "--batch"], data=payload, limit=bound, report=report,
+               isolated_config=isolated_config).stdout
     pos = 0
     for oid, kind, size in items:
         report.time_left()
@@ -453,20 +454,22 @@ def _batch_objects(root: Path, items: list[tuple[bytes, bytes, int]], report: Re
         raise ScanFailure
 
 
-def _revision(root: Path, revision: str, report: Report) -> None:
+def _revision(root: Path, revision: str, report: Report, *, isolated_config=False) -> None:
     if revision != "HEAD" and not _OID.fullmatch(revision.encode("ascii")):
         raise ScanFailure
-    shallow = _git(root, ["rev-parse", "--is-shallow-repository"], report=report).stdout.strip()
+    shallow = _git(root, ["rev-parse", "--is-shallow-repository"], report=report,
+                   isolated_config=isolated_config).stdout.strip()
     if shallow != b"false":
         raise ScanFailure
     args = ["rev-list", "--objects", "--no-object-names", revision]
-    ids = list(dict.fromkeys(_git(root, args, report=report).stdout.splitlines()))
+    ids = list(dict.fromkeys(_git(root, args, report=report, isolated_config=isolated_config).stdout.splitlines()))
     if len(ids) > MAX_OBJECTS or any(not _OID.fullmatch(oid) for oid in ids):
         raise ScanFailure
     if not ids:
         return
     output = _git(root, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-                  data=b"\n".join(ids) + b"\n", report=report).stdout.splitlines()
+                  data=b"\n".join(ids) + b"\n", report=report,
+                  isolated_config=isolated_config).stdout.splitlines()
     if len(output) != len(ids):
         raise ScanFailure
     batch: list[tuple[bytes, bytes, int]] = []
@@ -480,16 +483,16 @@ def _revision(root: Path, revision: str, report: Report) -> None:
         if kind == b"blob" and not _size_finding(report, size, f"История Git (объект {oid[:12].decode('ascii')})"):
             continue
         if batch and batch_size + size > MAX_BATCH_BYTES:
-            _batch_objects(root, batch, report)
+            _batch_objects(root, batch, report, isolated_config=isolated_config)
             batch, batch_size = [], 0
         if size + batch_size > report.remaining:
             raise ScanFailure
         batch.append((oid, kind, size))
         batch_size += size
-    _batch_objects(root, batch, report)
+    _batch_objects(root, batch, report, isolated_config=isolated_config)
 
 
-def scan_project(source: Path | None, metadata: Iterable[object] = ()) -> tuple[list[str], list[str]]:
+def scan_project(source: Path | None, metadata: Iterable[object] = (), *, isolated_config=False) -> tuple[list[str], list[str]]:
     """Check selected working files, local reachable history, and publication text."""
     report = Report()
     try:
@@ -498,7 +501,7 @@ def scan_project(source: Path | None, metadata: Iterable[object] = ()) -> tuple[
             if Path(tempfile.gettempdir()).resolve().is_relative_to(source):
                 raise ScanFailure
             is_repo = os.path.lexists(source / ".git")
-            tracked, untracked = _candidates(source, is_repo, report)
+            tracked, untracked = _candidates(source, is_repo, report, isolated_config=isolated_config)
             paths = tracked | untracked
             if len(paths) > MAX_FILES:
                 raise ScanFailure
@@ -507,9 +510,9 @@ def scan_project(source: Path | None, metadata: Iterable[object] = ()) -> tuple[
                 if report.remaining < 0:
                     raise ScanFailure
             if is_repo:
-                head = _git(source, ["rev-parse", "--verify", "--quiet", "HEAD"], allowed=(0, 1), report=report)
+                head = _git(source, ["rev-parse", "--verify", "--quiet", "HEAD"], allowed=(0, 1), report=report, isolated_config=isolated_config)
                 if head.returncode == 0:
-                    _revision(source, "HEAD", report)
+                    _revision(source, "HEAD", report, isolated_config=isolated_config)
         report.time_left()
     except ScanTimeout:
         report.add(True, "Превышено время проверки проекта (45 секунд). Исключите ненужные файлы или проверьте доступ к диску. Публикация заблокирована.")
@@ -518,11 +521,11 @@ def scan_project(source: Path | None, metadata: Iterable[object] = ()) -> tuple[
     return report.result()
 
 
-def scan_revision(root: Path, revision: str) -> tuple[list[str], list[str]]:
+def scan_revision(root: Path, revision: str, *, isolated_config=False) -> tuple[list[str], list[str]]:
     """Fail closed on the actual committed snapshot, including objects in history."""
     report = Report()
     try:
-        _revision(root, revision, report)
+        _revision(root, revision, report, isolated_config=isolated_config)
         report.time_left()
     except ScanTimeout:
         report.add(True, "Превышено время проверки итогового снимка Git. Публикация заблокирована.")

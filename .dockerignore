@@ -10,6 +10,8 @@
 !local_output.py
 !project_templates.py
 !update_checker.py
+!merge_engine.py
+!account_store.py
 !git_sync.py
 !forge_dispatch.py
 !project_scan.py
@@ -17,6 +19,7 @@
 static/**
 !static/icon.png
 !static/script.js
+!static/i18n.js
 !static/style.css
 !static/vendor/
 static/vendor/**

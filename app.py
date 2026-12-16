@@ -38,15 +38,17 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import HTTPConnection
 
-from github_manager import GitHubManager, GitPushConflictError, GitPushError, PublicationCancelled, ReleaseConflictError, RepositorySettingsError, _safe_github_call, is_git_oid
+from github_manager import GitHubManager, GitMergeBlocked, GitPushConflictError, GitPushError, PublicationCancelled, ReleaseConflictError, RepositorySettingsError, _safe_github_call, is_git_oid
 from github import GithubException
 from readme_generator import generate_readme_content, load_existing_readme, extract_readme_metadata
 from changelog_generator import ChangelogError, generate_changelog, list_changelog_refs
 from project_templates import TemplateError, generate_templates
-from local_output import OutputError, output_directory
+from local_output import OutputError, output_directory, merged_output_name, publish_merged_project
+from merge_engine import MergeError, POLICIES, local_merge_plan, export_repository, portable_path, source_root
 from update_checker import (AUTHOR_URL, UpdateError, check_update, download_update,
                             validate_selection)
-from project_scan import scan_project, open_project_entry, ScanFailure, MAX_FILES
+from project_scan import scan_project, open_project_entry, ScanFailure, MAX_FILES, Report
+from account_store import AccountStore, AccountError, CREDENTIAL, private_read, private_write
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -103,6 +105,24 @@ WS_PROTOCOL = "portfolioforge.v1"
 SESSION_SECRET = secrets.token_urlsafe(32)
 _REVIEW_KEY = secrets.token_bytes(32)
 _REVIEW_TTL = 30 * 60
+ACCOUNT_HEADER = "X-PortfolioForge-Account"
+_account_epoch = secrets.token_hex(16)
+_account_gate = threading.Lock()
+_account_requests = 0
+_account_changing = False
+account_store = AccountStore(DATA_DIR / "secrets")
+
+
+def _manager():
+    state = account_store.state()
+    if state is None:
+        return GitHubManager(env_path=ENV_PATH)
+    active = next((row for row in state["accounts"] if row["id"] == state["active"]), None)
+    # Explicit empty credential means disconnected. Never fall back to .env.
+    manager = GitHubManager(env_path=ENV_PATH, token=active["token"] if active else "")
+    manager.managed_account = True
+    return manager
+
 
 # Имя тега Git: латиница, цифры, точка, дефис, подчёркивание.
 TAG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -114,6 +134,7 @@ _manual_preflight_lock = threading.Lock()
 _changelog_lock = threading.Lock()
 _templates_lock = threading.Lock()
 _updates_lock = threading.Lock()
+_merge_lock = threading.Lock()
 _release_create_lock = threading.Lock()
 
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -148,22 +169,57 @@ def _valid_session(value: str) -> bool:
 
 @app.middleware("http")
 async def protect_local_api(request: Request, call_next):
+    global _account_requests, _account_changing
     if not _trusted_local_request(request):
         return JSONResponse({"error": "Запрос не из локального интерфейса."}, status_code=403)
     public = request.method in {"GET", "HEAD"} and (
         request.url.path == "/" or request.url.path.startswith("/static/")
     )
+    entered = False
+    changing = request.method == "POST" and request.url.path in {
+        "/accounts/add", "/accounts/switch", "/accounts/remove", "/save-token"
+    }
     if not public:
         values = request.headers.getlist(SESSION_HEADER)
         if len(values) != 1 or not _valid_session(values[0]):
             return JSONResponse({"error": "Требуется сессия приложения."}, status_code=401)
-    response = await call_next(request)
-    if not public or request.url.path == "/":
-        response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    return response
+        try:
+            with _account_gate:
+                if _account_changing or (changing and _account_requests):
+                    return JSONResponse({"error": "Дождитесь завершения текущей операции."}, status_code=409)
+                account_store.assert_current()
+                managed = account_store.state() is not None
+                supplied = request.headers.getlist(ACCOUNT_HEADER)
+                bootstrap = request.method == "GET" and request.url.path == "/accounts"
+                if not bootstrap and ((managed or supplied) and supplied != [_account_epoch]):
+                    return JSONResponse({"error": "Аккаунт изменился. Обновите контекст приложения."}, status_code=409)
+                if changing:
+                    _account_changing = True
+                else:
+                    _account_requests += 1
+                entered = True
+        except AccountError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except OSError:
+            return JSONResponse({"error": "Хранилище аккаунтов недоступно."}, status_code=409)
+    try:
+        try:
+            response = await call_next(request)
+        except AccountError as exc:
+            response = JSONResponse({"error": str(exc)}, status_code=409)
+        if not public or request.url.path == "/":
+            response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+    finally:
+        if entered:
+            with _account_gate:
+                if changing:
+                    _account_changing = False
+                else:
+                    _account_requests -= 1
 
 
 logger = logging.getLogger("portfolioforge")
@@ -172,6 +228,7 @@ logger.setLevel(logging.INFO)
 # --- Брокер логов: рассылает записи фронтенду через WebSocket -----------------
 ws_loop: asyncio.AbstractEventLoop | None = None
 ws_clients: set[WebSocket] = set()
+_ws_epochs: dict[WebSocket, str] = {}
 log_buffer: deque[dict[str, Any]] = deque(maxlen=200)
 _log_buffer_lock = threading.Lock()
 _publication_log_context = threading.local()
@@ -211,25 +268,29 @@ def _schedule_ws(frame: dict[str, Any]) -> None:
     if loop is None or loop.is_closed():
         return
     payload = json.dumps(frame)
+    epoch = _account_epoch
     try:
-        loop.call_soon_threadsafe(lambda: asyncio.create_task(_broadcast_to_clients(payload)))
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(_broadcast_to_clients(payload, epoch)))
     except RuntimeError:
         pass
 
 
-async def _broadcast_to_clients(payload: str) -> None:
+async def _broadcast_to_clients(payload: str, epoch: str | None = None) -> None:
     """Thread-safe broadcast to all WebSocket clients."""
     if ws_loop is None or not ws_clients:
         return
     async with _ws_lock:
         disconnected: list[WebSocket] = []
         for client in list(ws_clients):
+            if epoch is not None and (epoch != _account_epoch or _ws_epochs.get(client) != epoch):
+                continue
             try:
                 await client.send_text(payload)
             except Exception:
                 disconnected.append(client)
         for client in disconnected:
             ws_clients.discard(client)
+            _ws_epochs.pop(client, None)
 
 
 formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
@@ -295,6 +356,14 @@ class PublicationTasks:
     def end_settings(self):
         with self._lock:
             self._settings_active = False
+
+    def clear_account(self):
+        with self._lock:
+            if not self._settings_active or (self._job and self._job["state"] in self.ACTIVE):
+                raise AccountError("Публикация ещё выполняется.")
+            self._job = None
+            self._event = None
+            self._version += 1
 
     def _snapshot(self):
         # All public values are scalars; no request payload or credentials.
@@ -408,43 +477,59 @@ REPOS_FILE = DATA_DIR / "saved_repos.json"
 LAST_FOLDER_FILE = DATA_DIR / "last_folder.json"
 
 
+def _state_read(path):
+    resolved = account_store.data_path(path)
+    if resolved == path:
+        return resolved.read_bytes() if resolved.exists() else None
+    return private_read(resolved, 8 * 1024 * 1024)
+
+
+def _state_write(path, data):
+    resolved = account_store.data_path(path)
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    if resolved == path:
+        resolved.write_bytes(raw)
+    else:
+        private_write(resolved, raw, 8 * 1024 * 1024)
+
+
 def _load_last_folder() -> str | None:
-    """Возвращает последний выбранный пользователем путь к папке проекта."""
-    if not LAST_FOLDER_FILE.exists():
-        return None
     try:
-        data = json.loads(LAST_FOLDER_FILE.read_text(encoding="utf-8"))
+        raw = _state_read(LAST_FOLDER_FILE)
+        data = json.loads(raw) if raw is not None else {}
         folder = data.get("folder") if isinstance(data, dict) else None
         if isinstance(folder, str) and folder:
             path = Path(folder)
             if path.is_absolute() and path.is_dir():
                 return str(path)
         return None
+    except AccountError:
+        raise
     except (ValueError, OSError):
         return None
 
 
 def _save_last_folder(folder_path: str) -> None:
-    """Сохраняет последний выбранный путь к папке между запусками приложения."""
-    LAST_FOLDER_FILE.write_text(
-        json.dumps({"folder": folder_path}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _state_write(LAST_FOLDER_FILE, {"folder": folder_path})
 
 
 def _load_repos() -> list[dict[str, Any]]:
-    """Загружает список сохранённых репозиториев из JSON."""
-    if not REPOS_FILE.exists():
-        return []
     try:
-        return json.loads(REPOS_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        raw = _state_read(REPOS_FILE)
+        value = json.loads(raw) if raw is not None else []
+        if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+            raise ValueError
+        return value
+    except AccountError:
+        raise
+    except (ValueError, OSError):
+        if account_store.state() is not None:
+            raise AccountError("Не удалось прочитать библиотеку аккаунта.")
         return []
 
 
 def _save_repos(repos: list[dict[str, Any]]) -> None:
-    """Сохраняет список репозиториев в JSON."""
-    REPOS_FILE.write_text(json.dumps(repos, ensure_ascii=False, indent=2), encoding="utf-8")
+    _state_write(REPOS_FILE, repos)
 
 
 def _get_last_published_url() -> str | None:
@@ -613,6 +698,166 @@ def _local_receipt(kind, data, identity, expires):
     raw = json.dumps([kind, data, list(identity), expires], sort_keys=True,
                      ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     return hmac.new(_REVIEW_KEY, raw, hashlib.sha256).hexdigest()
+
+
+def _merge_folder_identity(path):
+    root = Path(path)
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise MergeError("Папка изменилась. Выберите её заново.")
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        raise MergeError("Недопустимая папка для слияния.")
+    return (info.st_dev, info.st_ino)
+
+
+def _choose_merge_folder():
+    if not _folder_dialog_lock.acquire(blocking=False):
+        return JSONResponse({"error": "Диалог выбора папки уже открыт."}, status_code=409)
+    try:
+        if desktop_window is None:
+            return JSONResponse({"error": "Нативное окно недоступно."}, status_code=503)
+        selected = desktop_window.create_file_dialog(
+            webview.FileDialog.FOLDER, directory=_load_last_folder() or str(Path.home()), allow_multiple=False)
+        if not selected:
+            return JSONResponse({"cancelled": True})
+        if isinstance(selected, (str, bytes)) or len(selected) != 1:
+            raise MergeError("Некорректная папка.")
+        path = str(Path(selected[0]).resolve(strict=True))
+        identity = _merge_folder_identity(path)
+        expires = int(time.time()) + 3600
+        return JSONResponse({"path": path, "expires": expires,
+                             "proof": _local_receipt("merge-folder", path, identity, expires)})
+    except Exception:
+        return JSONResponse({"error": "Не удалось безопасно выбрать папку."}, status_code=400)
+    finally:
+        _folder_dialog_lock.release()
+
+
+@app.post("/merge/select-folder")
+async def merge_select_folder(request: Request):
+    try:
+        if await _small_json(request) != {}:
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        return JSONResponse({"error": "Некорректный запрос."}, status_code=400)
+    return await run_in_threadpool(_choose_merge_folder)
+
+
+def _validate_merge_data(data, tickets):
+    if not isinstance(data, dict) or set(data) != {
+            "left", "right", "left_revision", "right_revision", "policy",
+            "allow_unrelated", "destination", "name"}:
+        raise MergeError("Некорректные данные слияния.")
+    for key in ("left", "right", "left_revision", "right_revision", "destination", "name"):
+        value = data[key]
+        if (not isinstance(value, str) or not value or len(value) > (4096 if key in
+                {"left", "right", "destination"} else 1024) or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            raise MergeError("Некорректные данные слияния.")
+        value.encode("utf-8")
+    if (not isinstance(data["policy"], str) or data["policy"] not in POLICIES or
+            type(data["allow_unrelated"]) is not bool):
+        raise MergeError("Выберите стратегию слияния.")
+    if "/" in data["name"] or len(data["name"]) > 100:
+        raise MergeError("Укажите имя новой папки, без пути.")
+    portable_path(data["name"].encode("utf-8"))
+    if not isinstance(tickets, dict) or set(tickets) != {"left", "right", "destination"}:
+        raise MergeError("Выберите папки через нативный диалог.")
+
+
+def _verify_merge_folders(data, tickets):
+    for key in ("left", "right", "destination"):
+        ticket = tickets[key]
+        if (not isinstance(ticket, dict) or set(ticket) != {"path", "proof", "expires"} or
+                ticket["path"] != data[key] or type(ticket["expires"]) is not int or
+                ticket["expires"] < int(time.time()) or not isinstance(ticket["proof"], str) or
+                not re.fullmatch(r"[a-f0-9]{64}", ticket["proof"])):
+            raise MergeError("Выбор папки устарел. Выберите её заново.")
+        identity = _merge_folder_identity(data[key])
+        if not hmac.compare_digest(ticket["proof"], _local_receipt(
+                "merge-folder", data[key], identity, ticket["expires"])):
+            raise MergeError("Выбор папки устарел. Выберите её заново.")
+    parent = Path(data["destination"])
+    for source in (Path(data["left"]), Path(data["right"])):
+        if parent.is_relative_to(source):
+            raise MergeError("Папка результата должна находиться вне обоих исходных проектов.")
+
+
+async def _merge_request(request: Request, apply: bool):
+    try:
+        body = await _small_json(request)
+        required = {"data", "tickets"} | ({"stamp", "proof", "expires", "confirm", "confirm_history"} if apply else set())
+        if not isinstance(body, dict) or set(body) != required:
+            raise ValueError
+        data, tickets = body["data"], body["tickets"]
+        _validate_merge_data(data, tickets)
+        if apply and (body["confirm"] is not True or body["confirm_history"] is not True or
+                      type(body["expires"]) is not int or
+                      not all(isinstance(body[key], str) and re.fullmatch(r"[a-f0-9]{64}", body[key])
+                              for key in ("stamp", "proof"))):
+            raise ValueError
+    except MergeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except (ValueError, TypeError, UnicodeError):
+        return JSONResponse({"error": "Некорректный запрос слияния."}, status_code=400)
+
+    def operation():
+        if not _merge_lock.acquire(blocking=False):
+            return JSONResponse({"error": "Другое слияние ещё выполняется."}, status_code=409)
+        reserved = False
+        try:
+            _verify_merge_folders(data, tickets)
+            if apply:
+                if body["expires"] < int(time.time()) or not hmac.compare_digest(body["proof"],
+                        _local_receipt("merge-plan", {"data": data, "tickets": tickets}, [body["stamp"]], body["expires"])):
+                    raise MergeError("Предпросмотр устарел. Повторите слияние.")
+                reserved = publication_tasks.begin_settings()
+                if not reserved:
+                    return JSONResponse({"error": "Дождитесь завершения публикации."}, status_code=409)
+            with local_merge_plan(data) as (work, plan, result, commit, roots):
+                if tuple(map(Path, (data["left"], data["right"]))) != roots:
+                    raise MergeError("Исходные папки изменились.")
+                _verify_merge_folders(data, tickets)
+                with output_directory(data["destination"]) as destination:
+                    output_name = merged_output_name(data["name"])
+                    if destination.exists(output_name):
+                        raise MergeError("Папка результата уже существует. Выберите новое имя.")
+                    if not apply:
+                        result["output_name"] = output_name
+                        if not result["blocked"]:
+                            expires = int(time.time()) + 1800
+                            result.update(expires=expires, proof=_local_receipt(
+                                "merge-plan", {"data": data, "tickets": tickets}, [result["stamp"]], expires))
+                        return JSONResponse(result)
+                    if result["blocked"] or result["stamp"] != body["stamp"]:
+                        raise MergeError("Исходные проекты или результат изменились. Повторите просмотр.")
+                    prepared = work.parent / "export"
+                    prepared.mkdir()
+                    export_repository(work, plan, commit, prepared)
+                    _verify_merge_folders(data, tickets)
+                    output_name = publish_merged_project(destination, data["name"], prepared)
+                    return JSONResponse({"ok": True, "path": str(destination.path / output_name),
+                                         "commit": commit, "tree": plan["tree"], "file_count": result["file_count"]})
+        except MergeError as exc:
+            return JSONResponse({"error": str(exc), "conflicts": exc.conflicts}, status_code=409)
+        except (OutputError, OSError):
+            return JSONResponse({"error": "Результат не подтверждён. Исходники не изменены; проверьте папку назначения."}, status_code=409)
+        except Exception:
+            return JSONResponse({"error": "Не удалось безопасно завершить слияние."}, status_code=500)
+        finally:
+            if reserved:
+                publication_tasks.end_settings()
+            _merge_lock.release()
+    return await run_in_threadpool(operation)
+
+
+@app.post("/merge/preview")
+async def merge_preview(request: Request):
+    return await _merge_request(request, False)
+
+
+@app.post("/merge/apply")
+async def merge_apply(request: Request):
+    return await _merge_request(request, True)
 
 
 async def _templates_request(request: Request, save: bool):
@@ -801,21 +1046,54 @@ _token_save_lock = threading.Lock()
 _repos_lock = threading.RLock()
 
 
+def _verify_account_addition(token, state):
+    """Check both identities without modifying the account store."""
+    candidate = GitHubManager(env_path=ENV_PATH, token=token)
+    try:
+        identity = candidate.profile_account()
+    finally:
+        _close_publication_manager(candidate)
+    if state is not None:
+        return identity, None
+
+    legacy = _manager()
+    try:
+        if not legacy.token:
+            return identity, None
+        if not CREDENTIAL.fullmatch(legacy.token):
+            raise AccountError("Прежний токен требует ручной миграции.")
+        try:
+            previous = identity if legacy.token == token else legacy.profile_account()
+        except RepositorySettingsError as exc:
+            raise RepositorySettingsError(
+                "Не удалось проверить прежний аккаунт. Проверьте его подключение перед добавлением нового.",
+                exc.status,
+            ) from None
+        return identity, {"id": previous["id"], "login": previous["login"], "token": legacy.token}
+    finally:
+        _close_publication_manager(legacy)
+
+
 @app.post("/validate-token")
 async def validate_token(request: Request) -> JSONResponse:
-    data = await request.json()
-    token = (data.get("token") or "").strip()
+    try:
+        data = await _small_json(request, limit=4096)
+        token = data.get("token") if isinstance(data, dict) and set(data) == {"token"} else None
+        if not isinstance(token,str) or not CREDENTIAL.fullmatch(token):
+            raise ValueError
+    except (ValueError,TypeError,UnicodeError):
+        return JSONResponse({"ok": False,"message":"Некорректная цель или токен."})
 
     def validate():
-        manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
-            ok, message = manager.validate_token(token)
-            return JSONResponse({"ok": ok, "message": message})
+            identity, _ = _verify_account_addition(token, account_store.state())
+            return JSONResponse({"ok": True, "message": f"Токен валиден. Пользователь: {identity['login']}"})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)})
+        except (AccountError, OSError, ValueError):
+            return JSONResponse({"ok": False, "message": "Не удалось безопасно изменить аккаунты. Проверьте прежний аккаунт и хранилище."})
         except Exception:
             return JSONResponse({"ok": False, "message": "Не удалось проверить токен."}, status_code=502)
-        finally:
-            _close_publication_manager(manager)
 
     return await run_in_threadpool(validate)
 
@@ -828,21 +1106,260 @@ async def save_token(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": "Токен не может быть пустым."}, status_code=400)
 
     def save():
+        if account_store.state() is not None:
+            return JSONResponse({"ok": False, "message": "Используйте настройки аккаунтов."}, status_code=409)
+        if not publication_tasks.begin_settings():
+            return JSONResponse({"ok": False, "message": "Дождитесь завершения публикации."}, status_code=409)
         with _token_save_lock:
             manager = None
             try:
-                manager = GitHubManager(env_path=ENV_PATH)
+                manager = _manager()
                 ok, message = manager.validate_token(token)
                 if not ok:
                     return JSONResponse({"ok": False, "message": message}, status_code=400)
                 manager.save_token(token)
+                _reset_account_context()
                 log_info("GITHUB_TOKEN сохранён в .env и прошёл валидацию.")
-                return JSONResponse({"ok": True, "message": "Токен сохранён и подтверждён."})
+                return JSONResponse({"ok": True, "message": "Токен сохранён и подтверждён.", "generation": _account_epoch})
             except Exception:
                 return JSONResponse({"ok": False, "message": "Не удалось проверить или сохранить токен."}, status_code=500)
             finally:
                 _close_publication_manager(manager)
+                publication_tasks.end_settings()
 
+    result = await run_in_threadpool(save)
+    if result.status_code == 200:
+        await _close_old_account_sockets()
+    return result
+
+
+def _reset_account_context():
+    global _account_epoch, _REVIEW_KEY
+    publication_tasks.clear_account()
+    _REVIEW_KEY = secrets.token_bytes(32)
+    _account_epoch = secrets.token_hex(16)
+    with _log_buffer_lock:
+        log_buffer.clear()
+
+
+async def _close_old_account_sockets():
+    async with _ws_lock:
+        for client in list(ws_clients):
+            if _ws_epochs.get(client) != _account_epoch:
+                ws_clients.discard(client)
+                _ws_epochs.pop(client, None)
+                try:
+                    await client.close(code=1008)
+                except (RuntimeError, WebSocketDisconnect):
+                    pass
+
+
+def _public_accounts(state=None):
+    if state is None:
+        state = account_store.state()
+    if state is None:
+        return {"managed": False, "active": None, "accounts": [], "generation": _account_epoch}
+    return {"managed": True, "active": state["active"], "generation": _account_epoch,
+            "accounts": [{"id": row["id"], "login": row["login"]} for row in state["accounts"]]}
+
+
+@app.get("/accounts")
+async def get_accounts():
+    return JSONResponse(_public_accounts())
+
+
+async def _change_account(request: Request, action: str):
+    try:
+        data = await _small_json(request, limit=4096)
+        key = "token" if action == "add" else "id"
+        if not isinstance(data, dict) or set(data) != {key, "confirm"} or data["confirm"] is not True:
+            raise ValueError
+        value = data[key]
+        if action == "add":
+            if not isinstance(value, str) or not CREDENTIAL.fullmatch(value):
+                raise ValueError
+        elif type(value) is not int or not 0 < value <= 9007199254740991:
+            raise ValueError
+    except (ValueError, UnicodeError, TypeError):
+        return JSONResponse({"error": "Некорректный аккаунт или отсутствует подтверждение."}, status_code=400)
+
+    def change():
+        if not publication_tasks.begin_settings():
+            return JSONResponse({"error": "Дождитесь завершения публикации."}, status_code=409)
+        managers = []
+        try:
+            state = account_store.state()
+            legacy_id = None
+            if action == "add":
+                identity, previous = _verify_account_addition(value, state)
+                if state is None:
+                    state = {"active": None, "accounts": []}
+                    if previous:
+                        legacy_id = previous["id"]
+                        state["accounts"].append(previous)
+                row = {"id": identity["id"], "login": identity["login"], "token": value}
+                state["accounts"] = [old for old in state["accounts"] if old["id"] != row["id"]] + [row]
+                state["active"] = row["id"]
+            else:
+                if state is None:
+                    raise AccountError("Сначала добавьте аккаунт.")
+                row = next((row for row in state["accounts"] if row["id"] == value), None)
+                if row is None:
+                    raise AccountError("Аккаунт не найден.")
+                if action == "switch":
+                    candidate = GitHubManager(env_path=ENV_PATH, token=row["token"])
+                    managers.append(candidate)
+                    identity = candidate.profile_account()
+                    if identity["id"] != row["id"]:
+                        raise AccountError("Токен принадлежит другому аккаунту.")
+                    row["login"] = identity["login"]
+                    state["active"] = value
+                else:
+                    # Removing active credentials disconnects; no implicit account selection.
+                    state["accounts"] = [old for old in state["accounts"] if old["id"] != value]
+                    if state["active"] == value:
+                        state["active"] = None
+            account_store.save(state, legacy_id=legacy_id, legacy_files=(REPOS_FILE, LAST_FOLDER_FILE))
+            _reset_account_context()
+            return JSONResponse({"ok": True, **_public_accounts(state)})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except (AccountError, OSError, ValueError):
+            return JSONResponse({"error": "Не удалось безопасно изменить аккаунты. Проверьте прежний аккаунт и хранилище."}, status_code=409)
+        except Exception:
+            return JSONResponse({"error": "Не удалось подтвердить аккаунт GitHub."}, status_code=502)
+        finally:
+            for manager in managers:
+                _close_publication_manager(manager)
+            publication_tasks.end_settings()
+
+    result = await run_in_threadpool(change)
+    if result.status_code == 200:
+        await _close_old_account_sockets()
+    return result
+
+
+@app.post("/accounts/add")
+async def add_account(request: Request):
+    return await _change_account(request, "add")
+
+
+@app.post("/accounts/switch")
+async def switch_account(request: Request):
+    return await _change_account(request, "switch")
+
+
+@app.post("/accounts/remove")
+async def remove_account(request: Request):
+    return await _change_account(request, "remove")
+
+
+@app.get("/app/preferences")
+async def get_preferences():
+    return JSONResponse(account_store.preferences())
+
+
+@app.post("/app/preferences")
+async def save_preferences(request: Request):
+    try:
+        data = await _small_json(request, limit=1024)
+        if not isinstance(data, dict) or set(data) != {"theme", "language"} or data["theme"] not in ("light", "dark") or data["language"] not in ("ru", "en"):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        return JSONResponse({"error": "Некорректные настройки оформления."}, status_code=400)
+    try:
+        await run_in_threadpool(account_store.save_preferences, data)
+        return JSONResponse({"ok": True})
+    except (AccountError, OSError):
+        return JSONResponse({"error": "Не удалось сохранить настройки оформления."}, status_code=409)
+
+
+def _profile_proof(manager, identity, expires):
+    # Bind the receipt to the exact credential without exposing the token
+    # or its digest to the renderer.
+    fingerprint = hashlib.sha256(manager.token.encode("utf-8")).hexdigest()
+    return _local_receipt("profile-readme", identity, [fingerprint], expires)
+
+
+@app.get("/profile")
+async def get_profile():
+    def load():
+        manager = None
+        try:
+            manager = _manager()
+            return JSONResponse({"account": manager.profile_account()})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Не удалось загрузить аккаунт GitHub."}, status_code=502)
+        finally:
+            _close_publication_manager(manager)
+    return await run_in_threadpool(load)
+
+
+@app.get("/profile/readme")
+async def get_profile_readme():
+    def load():
+        manager = None
+        try:
+            manager = _manager()
+            identity, content = manager.profile_readme()
+            expires = int(time.time()) + _REVIEW_TTL
+            return JSONResponse({"identity": identity, "content": content, "expires": expires,
+                                 "proof": _profile_proof(manager, identity, expires)})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Не удалось загрузить README профиля."}, status_code=502)
+        finally:
+            _close_publication_manager(manager)
+    return await run_in_threadpool(load)
+
+
+@app.post("/profile/readme")
+async def save_profile_readme(request: Request):
+    try:
+        data = await _small_json(request, limit=2 * 1024 * 1024)
+        if (not isinstance(data, dict) or set(data) != {"identity", "content", "proof", "expires", "confirm"}
+                or data["confirm"] is not True or not isinstance(data["identity"], dict)
+                or set(data["identity"]) != {"account_id", "login", "repo_id", "branch", "head", "sha"}
+                or not isinstance(data["content"], str) or len(data["content"].encode("utf-8")) > 262144
+                or "\0" in data["content"] or type(data["expires"]) is not int
+                or not isinstance(data["proof"], str) or not re.fullmatch(r"[0-9a-f]{64}", data["proof"])):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        return JSONResponse({"error": "Некорректный запрос или отсутствует подтверждение."}, status_code=400)
+
+    def save():
+        if not _release_create_lock.acquire(blocking=False):
+            return JSONResponse({"error": "Другая операция GitHub ещё выполняется."}, status_code=409)
+        reserved = False
+        manager = None
+        try:
+            reserved = publication_tasks.begin_settings()
+            if not reserved:
+                return JSONResponse({"error": "Дождитесь завершения публикации."}, status_code=409)
+            with _token_save_lock:
+                manager = _manager()
+                if (not manager.token or data["expires"] < int(time.time())
+                        or not hmac.compare_digest(data["proof"], _profile_proof(manager, data["identity"], data["expires"]))):
+                    return JSONResponse({"error": "Аккаунт или предпросмотр изменились. Загрузите README заново."}, status_code=409)
+                errors, _ = scan_project(None, (data["content"],))
+                if errors:
+                    return JSONResponse({"error": "README не прошёл проверку содержимого."}, status_code=400)
+                changed = manager.save_profile_readme(data["identity"], data["content"])
+                return JSONResponse({"ok": True, "changed": changed})
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Сохранение не подтверждено. Загрузите README перед повтором."}, status_code=502)
+        finally:
+            try:
+                _close_publication_manager(manager)
+            finally:
+                if reserved:
+                    publication_tasks.end_settings()
+                _release_create_lock.release()
     return await run_in_threadpool(save)
 
 
@@ -906,7 +1423,7 @@ def _remove_repo(name: str, remote: bool, *, canonical: bool) -> JSONResponse:
         reserved = tasks.begin_settings()
         if not reserved:
             return JSONResponse({"ok": False, "message": "Дождитесь завершения публикации."}, status_code=409)
-        manager = GitHubManager(env_path=ENV_PATH)
+        manager = _manager()
         if not manager.github or not manager.token:
             return JSONResponse({"ok": False, "message": "Токен не задан"}, status_code=400)
         full_name = matches[0].get("full_name") or identity
@@ -964,7 +1481,7 @@ async def list_user_repos() -> JSONResponse:
     def load():
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"repos": [], "error": "Токен не задан"}, status_code=400)
             repos = [
@@ -978,6 +1495,46 @@ async def list_user_repos() -> JSONResponse:
         finally:
             _close_publication_manager(manager)
 
+    return await run_in_threadpool(load)
+
+
+@app.get("/repos/browse-list")
+async def browse_repo_list(page: int = 1):
+    if not 1 <= page <= 100:
+        return JSONResponse({"error": "Некорректная страница репозиториев."}, status_code=400)
+    def load():
+        manager = None
+        try:
+            manager = _manager()
+            return JSONResponse(manager.browse_repositories(page))
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Не удалось загрузить репозитории."}, status_code=502)
+        finally:
+            _close_publication_manager(manager)
+    return await run_in_threadpool(load)
+
+
+@app.get("/repos/browse")
+async def browse_repo(full_name: str, branch: str = "", path: str = "", view: str = "files"):
+    if (not _valid_release_repo(full_name) or len(branch) > 255 or len(path) > 2048
+            or view not in ("files", "commits", "releases") or path and view != "files"
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in branch + path)
+            or "\\" in path or (path and (len(path.split("/")) > 12 or
+            any(not part or part in (".", "..") or len(part) > 255 for part in path.split("/"))))):
+        return JSONResponse({"error": "Некорректный репозиторий, ветка или путь."}, status_code=400)
+    def load():
+        manager = None
+        try:
+            manager = _manager()
+            return JSONResponse(manager.browse_repository(full_name, branch, path, view))
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Не удалось загрузить содержимое репозитория."}, status_code=502)
+        finally:
+            _close_publication_manager(manager)
     return await run_in_threadpool(load)
 
 
@@ -1007,7 +1564,7 @@ async def add_manual_repo(request: Request) -> JSONResponse:
         description = ""
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if manager.github and manager.token:
                 repo = _safe_github_call(manager.github.get_repo, full_name)
                 description = repo.description or ""
@@ -1036,7 +1593,7 @@ async def get_repo_details(name: str) -> JSONResponse:
             description = repo.get("description", "")
             if full_name and "/" in full_name:
                 try:
-                    manager = GitHubManager(env_path=ENV_PATH)
+                    manager = _manager()
                     if manager.github and manager.token:
                         gh_repo = _safe_github_call(manager.github.get_repo, full_name)
                         description = gh_repo.description or description
@@ -1056,17 +1613,18 @@ async def get_repo_details(name: str) -> JSONResponse:
 
 
 @app.get("/repos/branches")
-async def list_publication_branches(name: str) -> JSONResponse:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or name in {".", ".."}:
+async def list_publication_branches(name: str, full_name: str | None = None) -> JSONResponse:
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or name in {".", ".."} or
+        full_name is not None and (not _valid_release_repo(full_name) or full_name.split("/")[1].casefold() != name.casefold())):
         return JSONResponse({"error": "Укажите корректное имя репозитория."}, status_code=400)
 
     def lookup():
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
-            branches = manager.list_publication_branches(name)
+            branches = manager.list_publication_branches(name, **({"repository": full_name} if full_name is not None else {}))
             return JSONResponse({"branches": branches})
         except Exception:
             return JSONResponse({"error": "Не удалось получить ветки GitHub. Доступен ручной ввод."}, status_code=502)
@@ -1084,7 +1642,7 @@ async def repository_overview(full_name: str) -> JSONResponse:
     def lookup():
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
             return JSONResponse({"repo": manager.repository_overview(full_name)})
@@ -1159,7 +1717,7 @@ async def update_repository_settings(full_name: str, request: Request) -> JSONRe
             errors, _ = scan_project(None, (desired["description"], desired["homepage"], *desired["topics"], branch))
             if errors:
                 return JSONResponse({"error": "Настройки не прошли проверку содержимого."}, status_code=400)
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
             settings = manager.update_repository_settings(
@@ -1192,7 +1750,7 @@ async def list_tags(full_name: str) -> JSONResponse:
     def lookup():
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"tags": [], "error": "Токен не задан"}, status_code=400)
             ok, result = manager.get_tags(full_name)
@@ -1216,7 +1774,7 @@ async def get_release_info(tag: str, full_name: str) -> JSONResponse:
     def lookup():
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан"}, status_code=400)
             ok, result = manager.get_release(full_name, tag)
@@ -1250,7 +1808,7 @@ async def update_release_body(tag: str, full_name: str, request: Request) -> JSO
             errors, _ = scan_project(None, (body,))
             if errors:
                 return JSONResponse({"error": "ChangeLog не прошёл проверку содержимого."}, status_code=400)
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
             ok, message = manager.update_release_body(full_name, tag, body)
@@ -1288,7 +1846,7 @@ async def upload_release_asset(tag: str, full_name: str, request: Request) -> JS
                 if not _release_create_lock.acquire(blocking=False):
                     return JSONResponse({"error": "Другая операция с релизом ещё выполняется."}, status_code=409)
                 try:
-                    manager = GitHubManager(env_path=ENV_PATH)
+                    manager = _manager()
                     if not manager.github or not manager.token:
                         return JSONResponse({"ok": False, "error": "Токен не задан"}, status_code=400)
                     with tempfile.TemporaryDirectory() as directory:
@@ -1322,7 +1880,7 @@ async def delete_release_asset(tag: str, asset_id: int, full_name: str, name: st
             return JSONResponse({"error": "Другая операция с релизом ещё выполняется."}, status_code=409)
         manager = None
         try:
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
             ok, message = manager.delete_release_asset(full_name, tag, asset_id, name)
@@ -1339,6 +1897,91 @@ async def delete_release_asset(tag: str, asset_id: int, full_name: str, name: st
 
 def _valid_release_repo(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", name)) and name.split("/")[1] not in {".", ".."}
+
+
+def _release_origin(folder: str) -> str | None:
+    """Read only the native-selected root's explicit Git config; never fetch."""
+    from changelog_generator import _root, _git
+    import tempfile
+    selected = _load_last_folder()
+    root = Path(folder)
+    if not selected or not root.is_absolute() or root.resolve(strict=True) != Path(selected).resolve(strict=True):
+        raise ValueError
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError
+    if not os.path.lexists(root / ".git"):
+        return None
+    report = Report()
+    root = _root(str(root), report)
+    with tempfile.TemporaryDirectory(prefix="pf-release-origin-") as directory:
+        result = _git(Path(directory), ["config", "--file", str(root / ".git" / "config"),
+                      "--no-includes", "--null", "--get-all", "remote.origin.url"],
+                      allowed=(0, 1), limit=8192, report=report)
+    if result.returncode == 1 and not result.stdout:
+        return None
+    # No credentials, ports, rewrite rules, arbitrary hosts or ambiguous origins.
+    values = result.stdout.split(b"\0")
+    if len(values) != 2 or values[1] != b"":
+        raise ValueError
+    value = values[0].decode("ascii")
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,104})", value)
+    if not match:
+        raise ValueError
+    name = match[1].removesuffix(".git")
+    if not _valid_release_repo(name):
+        raise ValueError
+    return name
+
+
+@app.post("/repos/resolve-release-target")
+async def resolve_release_target(request: Request) -> JSONResponse:
+    """Resolve a suggestion, not a publication authorization."""
+    try:
+        data = await _small_json(request)
+        if not isinstance(data, dict) or set(data) != {"project_name", "selected_repo", "folder"}:
+            raise ValueError
+        name, selected, folder = (data[key] for key in ("project_name", "selected_repo", "folder"))
+        if (not all(isinstance(v, str) for v in (name, selected, folder))
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or name in {".", ".."}
+                or len(folder) > 4096 or "\0" in folder
+                or selected and (not _valid_release_repo(selected) or selected.split("/")[1].casefold() != name.casefold())):
+            raise ValueError
+    except (ValueError, UnicodeError, TypeError):
+        return JSONResponse({"error": "Выберите проект или укажите репозиторий вручную."}, status_code=400)
+
+    def resolve():
+        manager = None
+        try:
+            # A selected library entry can be retained when choosing an
+            # equally named folder. Do not silently override a different owner.
+            origin = _release_origin(folder) if folder else None
+            if selected and origin and selected.casefold() != origin.casefold():
+                return JSONResponse({"error": "Выбранный репозиторий отличается от origin. Укажите owner/repo вручную."}, status_code=409)
+            candidate = selected or origin
+            if candidate and candidate.split("/")[1].casefold() != name.casefold():
+                return JSONResponse({"error": "Имя проекта отличается от origin. Укажите репозиторий вручную."}, status_code=409)
+            manager = _manager()
+            if not manager.token:
+                return JSONResponse({"error": "Подключите аккаунт GitHub."}, status_code=400)
+            if not candidate:
+                candidate = manager.profile_account()["login"] + "/" + name
+            if not _valid_release_repo(candidate):
+                raise ValueError
+            result = manager._profile_api("GET", "/repos/" + candidate)
+            canonical = result.get("full_name")
+            if not isinstance(canonical, str) or not _valid_release_repo(canonical) or canonical.casefold() != candidate.casefold():
+                return JSONResponse({"error": "Репозиторий изменился. Укажите его вручную."}, status_code=409)
+            return JSONResponse({"full_name": canonical})
+        except (ValueError, OSError, ScanFailure, ChangelogError):
+            return JSONResponse({"error": "Не удалось однозначно определить репозиторий. Укажите owner/repo вручную."}, status_code=409)
+        except RepositorySettingsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        except Exception:
+            return JSONResponse({"error": "Не удалось подтвердить репозиторий. Укажите owner/repo вручную."}, status_code=502)
+        finally:
+            _close_publication_manager(manager)
+    return await run_in_threadpool(resolve)
 
 
 def _valid_release_tag(tag: str) -> bool:
@@ -1378,7 +2021,7 @@ async def create_release(tag: str, full_name: str, request: Request) -> JSONResp
             errors, _ = scan_project(None, (body,))
             if errors:
                 return JSONResponse({"error": "ChangeLog не прошёл проверку содержимого."}, status_code=400)
-            manager = GitHubManager(env_path=ENV_PATH)
+            manager = _manager()
             if not manager.github or not manager.token:
                 return JSONResponse({"error": "Токен не задан."}, status_code=400)
             manager.last_repo_full_name = full_name
@@ -1441,6 +2084,18 @@ def _normalize_publish_data(raw: Any) -> dict[str, Any]:
         data[key] = value
     data["readme_content"] = raw.get("readme_content")
     data["expected_remote_oid"] = raw.get("expected_remote_oid")
+    if "repository" in raw:
+        target = raw["repository"]
+        if not isinstance(target, str) or not _valid_release_repo(target) or target.split("/")[1].casefold() != data["project_name"].casefold():
+            raise ValueError("Целевой репозиторий не совпадает с запросом.")
+        data["repository"] = target
+    if "auto_merge" in raw:
+        merge = raw["auto_merge"]
+        if (not isinstance(merge, dict) or set(merge) != {"policy", "allow_unrelated"} or
+                not isinstance(merge["policy"], str) or merge["policy"] not in POLICIES or
+                type(merge["allow_unrelated"]) is not bool or not data["update_if_exists"] or data["force_push"]):
+            raise ValueError("Автоматическое слияние требует обновления существующей ветки без force push.")
+        data["auto_merge"] = merge
     if "review" in raw:
         review = raw["review"]
         if (not isinstance(review, dict) or set(review) != {"stamp", "proof", "expires", "selected", "confirm_history"}
@@ -1491,7 +2146,9 @@ def _close_publication_manager(manager):
 
 
 def _check_publish_data(data: dict[str, Any]) -> tuple[GitHubManager, dict[str, Any]]:
-    manager = GitHubManager(env_path=ENV_PATH)
+    if "auto_merge" in data:
+        source_root(data["folder_path"], Report())
+    manager = _manager()
     try:
         result = manager.preflight(
             data["project_name"], data["folder_path"], data["branch"],
@@ -1499,6 +2156,7 @@ def _check_publish_data(data: dict[str, Any]) -> tuple[GitHubManager, dict[str, 
             demo_link=data["demo_link"], readme_content=data["readme_content"],
             update_if_exists=data["update_if_exists"], force_push=data["force_push"],
             expected_remote_oid=data["expected_remote_oid"],
+            **({"isolated_config": True} if "auto_merge" in data else {}),
         )
         return manager, result
     except BaseException:
@@ -1573,11 +2231,14 @@ async def publish_preview(request: Request) -> JSONResponse:
                 return JSONResponse({**result, "error": "Проверка проекта не пройдена."}, status_code=400)
             result = manager.preview_publication(
                 data["project_name"], data["folder_path"], data["branch"],
-                readme_content=_publication_readme(data), update_if_exists=data["update_if_exists"])
+                readme_content=_publication_readme(data), update_if_exists=data["update_if_exists"],
+                **{key: data[key] for key in ("auto_merge", "repository") if key in data})
             expires = int(time.time()) + _REVIEW_TTL
             return JSONResponse({**result, "expires": expires,
                                  "proof": _review_proof(data, result["stamp"], expires)})
-        except GitPushError as exc:
+        except GitMergeBlocked as exc:
+            return JSONResponse({"error": str(exc), "merge_conflicts": exc.conflicts}, status_code=409)
+        except (GitPushError, MergeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         except Exception:
             return JSONResponse({"error": "Не удалось безопасно получить изменения проекта."}, status_code=502)
@@ -1599,6 +2260,8 @@ async def publish(request: Request) -> JSONResponse:
     data, request_id, error = await _read_publish_request(request)
     if error is not None:
         return JSONResponse({**error, "error": " ".join(error["errors"])}, status_code=400)
+    if "auto_merge" in data and ("review" not in data or data["review"]["confirm_history"] is not True):
+        return JSONResponse({"error": "Сначала подтвердите просмотр результата слияния и историю Git."}, status_code=400)
 
     tasks = publication_tasks
     job_id, cancel_event, snapshot = tasks.reserve(request_id)
@@ -1641,7 +2304,7 @@ async def publish(request: Request) -> JSONResponse:
                         outcome = ("cancelled", "Публикация отменена до изменения GitHub.", {})
                         return
                     readme_content = _publication_readme(data)
-                    review_args = {"review": data["review"]} if "review" in data else {}
+                    review_args = {key: data[key] for key in ("review", "auto_merge", "repository") if key in data}
                     manager.create_and_push_repo(
                         data["project_name"], data["description"], data["folder_path"],
                         update_if_exists=data["update_if_exists"], private=data["private"],
@@ -1734,17 +2397,29 @@ async def publish_cancel(request: Request) -> JSONResponse:
 async def ws_logs(websocket: WebSocket) -> None:
     """WebSocket-канал для стриминга логов в правую панель UI."""
     protocols = websocket.scope.get("subprotocols", [])
+    epoch = _account_epoch
+    try:
+        managed = account_store.state() is not None
+    except (AccountError, OSError):
+        await websocket.close(code=1008)
+        return
     if (
         not _trusted_local_request(websocket, require_origin=True)
-        or len(protocols) != 2 or protocols[0] != WS_PROTOCOL
+        or len(protocols) not in (2, 3) or protocols[0] != WS_PROTOCOL
         or not _valid_session(protocols[1])
+        or ((managed or len(protocols) == 3) and protocols[2:] != [epoch])
+        or _account_changing
     ):
         await websocket.close(code=1008)
         return
     await websocket.accept(subprotocol=WS_PROTOCOL)
     try:
         async with _ws_lock:
+            if epoch != _account_epoch or _account_changing:
+                await websocket.close(code=1008)
+                return
             ws_clients.add(websocket)
+            _ws_epochs[websocket] = epoch
             # Establish the authoritative job before replaying tagged logs.
             await websocket.send_text(json.dumps(publication_tasks.snapshot()))
             with _log_buffer_lock:
@@ -1757,6 +2432,7 @@ async def ws_logs(websocket: WebSocket) -> None:
         pass
     finally:
         ws_clients.discard(websocket)
+        _ws_epochs.pop(websocket, None)
 
 
 def parse_cli_args():
@@ -1789,7 +2465,7 @@ async def publish_headless(args) -> int:
         return 1
 
     # Проверяем токен
-    manager = GitHubManager(env_path=ENV_PATH, token=args.token)
+    manager = GitHubManager(env_path=ENV_PATH, token=args.token) if args.token is not None else _manager()
     if not manager.token:
         log_info("GITHUB_TOKEN не задан. Укажите --token или сохраните через GUI")
         return 1

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION = "v0.7.0-beta"
+VERSION = "v0.9.0-beta"
 MARKER = ".portfolioforge-install.json"
 MARKER_CONTENT = {"product": "PortfolioForge", "version": VERSION}
 

@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+import hashlib
 from pathlib import Path
 import secrets
+import shutil
 import stat
 import sys
+import tempfile
+import zipfile
 
 
 class OutputError(ValueError):
@@ -123,6 +127,19 @@ class _WindowsDirectory:
             self.close_handle(handle)
         self.handles.clear()
 
+    def rename_handle(self, handle, name):
+        c, w = self.ctypes, self.types
+        class RenameInfo(c.Structure):
+            _fields_ = [("Flags", w.DWORD), ("RootDirectory", w.HANDLE),
+                        ("FileNameLength", w.DWORD), ("FileName", w.WCHAR * 1)]
+        raw = name.encode("utf-16-le")
+        buffer = c.create_string_buffer(c.sizeof(RenameInfo) + len(raw) + 2)
+        info = RenameInfo.from_buffer(buffer)
+        info.Flags, info.RootDirectory, info.FileNameLength = 0, self.handles[-1], len(raw)
+        c.memmove(c.addressof(buffer) + RenameInfo.FileName.offset, raw, len(raw))
+        if not self.set_info(handle, 3, buffer, len(buffer)):
+            raise c.WinError(c.get_last_error())
+
     def write(self, name, writer, check):
         import msvcrt
         c, w = self.ctypes, self.types
@@ -143,16 +160,7 @@ class _WindowsDirectory:
                 check()
                 # FILE_RENAME_INFO, ReplaceIfExists=FALSE, relative to the
                 # held directory handle. See Microsoft Win32 documentation.
-                class RenameInfo(c.Structure):
-                    _fields_ = [("Flags", w.DWORD), ("RootDirectory", w.HANDLE),
-                                ("FileNameLength", w.DWORD), ("FileName", w.WCHAR * 1)]
-                raw = name.encode("utf-16-le")
-                buffer = c.create_string_buffer(c.sizeof(RenameInfo) + len(raw) + 2)
-                info = RenameInfo.from_buffer(buffer)
-                info.Flags, info.RootDirectory, info.FileNameLength = 0, self.handles[-1], len(raw)
-                c.memmove(c.addressof(buffer) + RenameInfo.FileName.offset, raw, len(raw))
-                if not self.set_info(handle, 3, buffer, len(buffer)):
-                    raise c.WinError(c.get_last_error())
+                self.rename_handle(handle, name)
                 renamed = True
             finally:
                 if not renamed:
@@ -190,3 +198,164 @@ def output_directory(folder):
             os.close(fd)
         if windows is not None:
             windows.close()
+
+
+def _copy_private_tree(source, destination, *, fd=None, windows=None):
+    """Only copy the application's generated regular files/directories."""
+    for entry in source.iterdir():
+        info = entry.lstat()
+        if _plain(info):
+            if fd is not None:
+                os.mkdir(entry.name, 0o700, dir_fd=fd)
+                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    _copy_private_tree(entry, destination / entry.name, fd=child)
+                finally:
+                    os.close(child)
+            else:
+                target = destination / entry.name
+                target.mkdir()
+                handle = windows._open(target, 0x80, 1, 3, 0x02200000)
+                try:
+                    attributes = (windows.types.DWORD * 2)()
+                    if (not windows.get_info(handle, 9, windows.ctypes.byref(attributes), windows.ctypes.sizeof(attributes))
+                            or attributes[0] & 0x400 or not attributes[0] & 0x10):
+                        raise OutputError("Временный каталог изменился.")
+                    _copy_private_tree(entry, target, windows=windows)
+                finally:
+                    windows.close_handle(handle)
+        elif stat.S_ISREG(info.st_mode) and not getattr(info, "st_reparse_tag", 0):
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            target = entry.name if fd is not None else destination / entry.name
+            descriptor = os.open(target, flags, 0o700 if info.st_mode & stat.S_IXUSR else 0o600, dir_fd=fd)
+            with os.fdopen(descriptor, "wb") as stream, entry.open("rb") as original:
+                shutil.copyfileobj(original, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            raise OutputError("Неподдерживаемый тип файла в подготовленном проекте.")
+
+
+def _private_posix(info):
+    return _plain(info) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+
+
+def _verify_private_tree(source, fd):
+    """Compare every staged entry including Git metadata via held descriptors."""
+    if set(os.listdir(fd)) != {entry.name for entry in source.iterdir()}:
+        raise OutputError("Содержимое временного каталога изменилось.")
+    for entry in source.iterdir():
+        expected = entry.lstat()
+        actual = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+        if _plain(expected) and _private_posix(actual):
+            child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if _identity(os.fstat(child)) != _identity(actual):
+                    raise OutputError("Временный каталог изменился.")
+                _verify_private_tree(entry, child)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(expected.st_mode) and stat.S_ISREG(actual.st_mode):
+            if (actual.st_uid != os.geteuid() or actual.st_mode & 0o022 or actual.st_nlink != 1
+                    or actual.st_size != expected.st_size
+                    or bool(actual.st_mode & stat.S_IXUSR) != bool(expected.st_mode & stat.S_IXUSR)):
+                raise OutputError("Файл результата изменился.")
+            child = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(child, "rb") as staged, entry.open("rb") as original:
+                if (_identity(os.fstat(staged.fileno())) != _identity(actual)
+                        or hashlib.file_digest(staged, "sha256").digest() !=
+                        hashlib.file_digest(original, "sha256").digest()):
+                    raise OutputError("Файл результата изменился.")
+        else:
+            raise OutputError("Содержимое временного каталога изменилось.")
+
+
+def publish_directory(directory, name, source):
+    """Promote a private staged tree without replacing an existing entry.
+
+    Linux uses renameat2(RENAME_NOREPLACE), Windows uses the pinned
+    directory handle. A failed operation never removes the final destination.
+    """
+    directory._check()
+    directory._name(name)
+    if directory.exists(name):
+        raise FileExistsError(name)
+    stage_name = ".portfolioforge-merge-" + secrets.token_hex(16)
+    stage_path = directory.path / stage_name
+    if directory.fd is not None:
+        # A named directory cannot be promoted securely from a namespace
+        # writable by another local principal. POSIX ACL effective group
+        # rights are included in the group mode mask.
+        if not _private_posix(os.fstat(directory.fd)):
+            raise OutputError("Выберите принадлежащую вам папку без записи для группы и других пользователей.")
+        import ctypes
+        lib = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(lib, "renameat2", None)
+        if rename is None:
+            raise OutputError("Файловая система не поддерживает безопасное создание проекта.")
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        os.mkdir(stage_name, 0o700, dir_fd=directory.fd)
+        stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory.fd)
+        identity = _identity(os.fstat(stage_fd))
+        promoted = False
+        owned_stage = _private_posix(os.fstat(stage_fd))
+        try:
+            if not owned_stage or os.listdir(stage_fd):
+                raise OutputError("Временный каталог изменился.")
+            _copy_private_tree(source, stage_path, fd=stage_fd)
+            _verify_private_tree(source, stage_fd)
+            directory._check()
+            if (not _private_posix(os.fstat(directory.fd))
+                    or _identity(os.stat(stage_name, dir_fd=directory.fd, follow_symlinks=False)) != identity):
+                raise OutputError("Временный каталог изменился.")
+            if rename(directory.fd, os.fsencode(stage_name), directory.fd, os.fsencode(name), 1):
+                raise OSError(ctypes.get_errno(), "Directory promotion failed")
+            promoted = True
+            if _identity(os.stat(name, dir_fd=directory.fd, follow_symlinks=False)) != identity:
+                raise OutputError("Итоговый каталог не удалось подтвердить.")
+            directory._check()
+        finally:
+            os.close(stage_fd)
+            if owned_stage and not promoted and shutil.rmtree.avoids_symlink_attacks:
+                try:
+                    if _identity(os.stat(stage_name, dir_fd=directory.fd, follow_symlinks=False)) == identity:
+                        shutil.rmtree(stage_name, dir_fd=directory.fd)
+                except OSError:
+                    pass
+    else:
+        raise OutputError("Безопасное создание каталога недоступно.")
+
+
+def merged_output_name(name):
+    return name + ".zip" if sys.platform == "win32" else name
+
+
+def publish_merged_project(directory, name, source):
+    """Linux folder, Windows complete Git-project ZIP via pinned file output."""
+    target = merged_output_name(name)
+    if sys.platform != "win32":
+        publish_directory(directory, target, source)
+        return target
+    # An archive avoids a mutable staging directory on Windows. The source
+    # is the application's already verified private export, not user paths.
+    with tempfile.TemporaryFile() as staging:
+        with zipfile.ZipFile(staging, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for entry in sorted(source.rglob("*")):
+                info = entry.lstat()
+                if not (_plain(info) or stat.S_ISREG(info.st_mode) and not getattr(info, "st_reparse_tag", 0)):
+                    raise OutputError("Неподдерживаемый тип файла в подготовленном проекте.")
+                archive.write(entry, entry.relative_to(source).as_posix())
+        staging.seek(0)
+        with zipfile.ZipFile(staging) as archive:
+            expected = {p.relative_to(source).as_posix() + ("/" if p.is_dir() else "") for p in source.rglob("*")}
+            if set(archive.namelist()) != expected or len(archive.namelist()) != len(expected) or archive.testzip() is not None:
+                raise OutputError("Архив результата не прошёл проверку.")
+            for entry in archive.infolist():
+                if not entry.is_dir():
+                    with archive.open(entry) as actual, (source / entry.filename).open("rb") as original:
+                        if hashlib.file_digest(actual, "sha256").digest() != hashlib.file_digest(original, "sha256").digest():
+                            raise OutputError("Архив результата изменился.")
+        staging.seek(0)
+        directory.write(target, lambda stream: shutil.copyfileobj(staging, stream))
+    return target

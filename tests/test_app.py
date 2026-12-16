@@ -441,7 +441,8 @@ class TestEndpoints:
         with patch("app.GitHubManager") as mock_manager_class:
             mock_manager = Mock()
             mock_manager_class.return_value = mock_manager
-            mock_manager.validate_token.return_value = (True, "Токен валиден. Пользователь: testuser")
+            mock_manager.token = None
+            mock_manager.profile_account.return_value = {"id": 123, "login": "testuser"}
 
             response = client.post("/validate-token", json={"token": "dummy_test"})
             assert response.status_code == 200
@@ -454,9 +455,11 @@ class TestEndpoints:
         with patch("app.GitHubManager") as mock_manager_class:
             mock_manager = Mock()
             mock_manager_class.return_value = mock_manager
-            mock_manager.validate_token.return_value = (False, "Неверный токен")
+            mock_manager.profile_account.side_effect = app_module.RepositorySettingsError("Неверный токен", 401)
 
-            response = client.post("/validate-token", json={"token": "bad"})
+            response = client.post("/validate-token", json={"token": "dummy_invalid_fixture"})
+            mock_manager.profile_account.assert_called_once_with()
+            assert response.json()["message"] == "Неверный токен"
             assert response.status_code == 200
             data = response.json()
             assert data["ok"] is False
@@ -1637,3 +1640,413 @@ def test_update_checker_author_open_is_fixed_and_authenticated(client):
         assert not open_browser.called
         assert client.post("/author/open", json={}).json() == {"ok": True}
         open_browser.assert_called_once_with("https://github.com/qwexhausted21", 2)
+
+
+def merge_fixture(tmp_path, client):
+    a, b = tmp_path / "left", tmp_path / "right"
+    a.mkdir(); b.mkdir()
+    (a / "a.txt").write_text("left")
+    (b / "b.txt").write_text("right")
+    data = {"left": str(a), "right": str(b), "destination": str(tmp_path),
+            "left_revision": "WORKTREE", "right_revision": "WORKTREE",
+            "policy": "stop", "allow_unrelated": True, "name": "merged"}
+    tickets = {}
+    for key in ("left", "right", "destination"):
+        window = Mock()
+        window.create_file_dialog.return_value = [data[key]]
+        with patch.object(app_module, "desktop_window", window):
+            response = client.post("/merge/select-folder", json={})
+        assert response.status_code == 200
+        tickets[key] = response.json()
+    return data, tickets
+
+
+def test_merge_api_preview_apply_and_no_overwrite(tmp_path, client):
+    data, tickets = merge_fixture(tmp_path, client)
+    payload = {"data": data, "tickets": tickets}
+    with patch.object(app_module, "GitHubManager") as manager:
+        response = client.post("/merge/preview", json=payload)
+        assert response.status_code == 200, response.json()
+        plan = response.json()
+        assert plan["file_count"] == 2 and not plan["blocked"]
+        assert not (tmp_path / "merged").exists()
+        apply = {**payload, **{k: plan[k] for k in ("stamp", "proof", "expires")},
+                 "confirm": True, "confirm_history": True}
+        assert client.post("/merge/apply", json={**apply, "confirm_history": False}).status_code == 400
+        assert client.post("/merge/apply", json={**apply, "proof": "0"*64}).status_code == 409
+        response = client.post("/merge/apply", json=apply)
+        assert response.status_code == 200, response.json()
+        assert response.json()["tree"] == plan["tree"]
+        assert (tmp_path / "merged" / "a.txt").read_text() == "left"
+        assert (tmp_path / "merged" / "b.txt").read_text() == "right"
+        assert client.post("/merge/apply", json=apply).status_code == 409
+        manager.assert_not_called()
+    assert (tmp_path / "left" / "a.txt").read_text() == "left"
+
+
+def test_merge_api_rejects_stale_source_and_changed_ticket(tmp_path, client):
+    data, tickets = merge_fixture(tmp_path, client)
+    payload = {"data": data, "tickets": tickets}
+    plan = client.post("/merge/preview", json=payload).json()
+    apply = {**payload, **{k: plan[k] for k in ("stamp", "proof", "expires")},
+             "confirm": True, "confirm_history": True}
+    identity = app_module._merge_folder_identity(data["left"])
+    expiry = tickets["left"]["expires"] + 1
+    other = {**tickets, "left": {"path": data["left"], "expires": expiry,
+        "proof": app_module._local_receipt("merge-folder", data["left"], identity, expiry)}}
+    assert client.post("/merge/apply", json={**apply, "tickets": other}).status_code == 409
+    (tmp_path / "left" / "a.txt").write_text("new")
+    assert client.post("/merge/apply", json=apply).status_code == 409
+    assert not (tmp_path / "merged").exists()
+
+
+def test_merge_api_requires_native_tickets_and_authenticated_session(tmp_path, client):
+    data, tickets = merge_fixture(tmp_path, client)
+    payload = {"data": data, "tickets": tickets}
+    assert local_client().post("/merge/preview", json=payload).status_code in (401, 403)
+    assert client.post("/merge/preview", json={**payload, "tickets": {}}).status_code == 400
+    assert client.post("/merge/preview", json={**payload, "data": {**data, "name": "../x"}}).status_code == 400
+    assert client.post("/merge/preview", json={**payload, "data": {**data, "destination": data["left"]},
+        "tickets": {**tickets, "destination": tickets["left"]}}).status_code == 409
+
+
+def test_auto_merge_publication_requires_history_review(client):
+    payload = {"project_name":"sample", "folder_path":"/synthetic/project", "branch":"main",
+               "update_if_exists":True, "auto_merge":{"policy":"local", "allow_unrelated":False}}
+    with patch.object(app_module, "GitHubManager") as manager:
+        assert client.post("/publish", json=payload).status_code == 400
+        assert client.post("/publish", json={**payload, "force_push": True}).status_code == 400
+        manager.assert_not_called()
+
+
+def test_profile_readme_receipt_requires_confirmation_and_same_token(client, monkeypatch):
+    manager = Mock()
+    manager.token = "dummy_profile_fixture"
+    identity = {"account_id":123,"login":"fixture-user","repo_id":456,"branch":"main",
+                "head":"a"*40,"sha":"b"*40}
+    manager.profile_readme.return_value = (identity, "# Old")
+    manager.save_profile_readme.return_value = True
+    monkeypatch.setattr(app_module, "GitHubManager", lambda **kwargs: manager)
+    loaded = client.get("/profile/readme")
+    assert loaded.status_code == 200
+    receipt = loaded.json()
+    body = {key:receipt[key] for key in ("identity","proof","expires")}
+    body.update(content="# New", confirm=False)
+    assert client.post("/profile/readme", json=body).status_code == 400
+    manager.save_profile_readme.assert_not_called()
+    body["confirm"] = True
+    manager.token = "dummy_other_fixture"
+    assert client.post("/profile/readme", json=body).status_code == 409
+    manager.save_profile_readme.assert_not_called()
+    manager.token = "dummy_profile_fixture"
+    tampered = {**body,"identity":{**identity,"repo_id":999}}
+    assert client.post("/profile/readme", json=tampered).status_code == 409
+    manager.save_profile_readme.assert_not_called()
+    secret = "ghp_" + "Z" * 36
+    refused = client.post("/profile/readme", json={**body, "content": secret})
+    assert refused.status_code == 400 and secret not in refused.text
+    manager.save_profile_readme.assert_not_called()
+    response = client.post("/profile/readme", json=body)
+    assert response.status_code == 200 and response.json()["changed"] is True
+    manager.save_profile_readme.assert_called_once_with(identity,"# New")
+
+
+def test_profile_endpoints_require_local_session():
+    with local_client() as client:
+        for path in ("/profile", "/profile/readme"):
+            assert client.get(path).status_code in (401,403)
+        assert client.post("/profile/readme",json={}).status_code in (401,403)
+
+
+def test_release_target_selected_repository_verified(client):
+    manager = Mock()
+    manager.token = "dummy_profile_fixture"
+    manager._profile_api.return_value = {"full_name":"FixtureOrg/sample"}
+    with patch.object(app_module,"GitHubManager",return_value=manager):
+        result = client.post("/repos/resolve-release-target",json={
+            "project_name":"sample","selected_repo":"fixtureorg/sample","folder":""})
+    assert result.status_code == 200 and result.json() == {"full_name":"FixtureOrg/sample"}
+    manager._profile_api.assert_called_once_with("GET","/repos/fixtureorg/sample")
+    manager.profile_account.assert_not_called()
+
+
+@pytest.mark.parametrize("origin",["https://github.com/FixtureOrg/sample.git","git@github.com:FixtureOrg/sample.git","ssh://git@github.com/FixtureOrg/sample.git"])
+def test_release_target_reads_origin_without_fetch(client,tmp_path,origin):
+    import subprocess
+    subprocess.run(["git","init","--template=",str(tmp_path)],check=True,capture_output=True)
+    subprocess.run(["git","-C",str(tmp_path),"config","--local","remote.origin.url",origin],check=True)
+    manager=Mock()
+    manager.token="dummy_profile_fixture"
+    manager._profile_api.return_value={"full_name":"FixtureOrg/sample"}
+    with patch.object(app_module,"_load_last_folder",return_value=str(tmp_path)), patch.object(app_module,"GitHubManager",return_value=manager):
+        result=client.post("/repos/resolve-release-target",json={"project_name":"sample","selected_repo":"","folder":str(tmp_path)})
+    assert result.status_code==200,result.json()
+    assert result.json()["full_name"]=="FixtureOrg/sample"
+    manager.profile_account.assert_not_called()
+
+
+def test_release_target_fallback_and_rejects_mismatched_canonical(client,tmp_path):
+    manager=Mock()
+    manager.token="dummy_profile_fixture"
+    manager.profile_account.return_value={"login":"fixture-user"}
+    manager._profile_api.return_value={"full_name":"fixture-user/sample"}
+    payload={"project_name":"sample","selected_repo":"","folder":str(tmp_path)}
+    with patch.object(app_module,"_load_last_folder",return_value=str(tmp_path)),patch.object(app_module,"GitHubManager",return_value=manager):
+        assert client.post("/repos/resolve-release-target",json=payload).json()=={"full_name":"fixture-user/sample"}
+        manager._profile_api.return_value={"full_name":"other/sample"}
+        assert client.post("/repos/resolve-release-target",json=payload).status_code==409
+    manager._profile_api.assert_called_with("GET","/repos/fixture-user/sample")
+
+
+@pytest.mark.parametrize("origin",["https://other.invalid/org/sample.git","https://fixture:" + "dummy_secret" + "@github.com/org/sample.git","https://github.com/org/other.git"])
+def test_release_target_unsafe_or_mismatched_origin_no_fallback(client,tmp_path,origin):
+    import subprocess
+    subprocess.run(["git","init","--template=",str(tmp_path)],check=True,capture_output=True)
+    subprocess.run(["git","-C",str(tmp_path),"config","--local","remote.origin.url",origin],check=True)
+    with patch.object(app_module,"_load_last_folder",return_value=str(tmp_path)),patch.object(app_module,"GitHubManager") as manager:
+        result=client.post("/repos/resolve-release-target",json={"project_name":"sample","selected_repo":"","folder":str(tmp_path)})
+    assert result.status_code==409
+    assert "dummy_secret" not in result.text
+    manager.assert_not_called()
+
+
+def test_release_target_requires_session_and_selected_native_folder(client,tmp_path):
+    body={"project_name":"sample","selected_repo":"","folder":str(tmp_path)}
+    assert local_client().post("/repos/resolve-release-target",json=body).status_code in (401,403)
+    with patch.object(app_module,"_load_last_folder",return_value=None),patch.object(app_module,"GitHubManager") as manager:
+        assert client.post("/repos/resolve-release-target",json=body).status_code==409
+    manager.assert_not_called()
+
+
+def test_release_target_conflicting_library_owner_and_origin_refuses(client,tmp_path):
+    import subprocess
+    subprocess.run(["git","init","--template=",str(tmp_path)],check=True,capture_output=True)
+    subprocess.run(["git","-C",str(tmp_path),"config","--local","remote.origin.url","https://github.com/OrgB/sample.git"],check=True)
+    with patch.object(app_module,"_load_last_folder",return_value=str(tmp_path)),patch.object(app_module,"GitHubManager") as manager:
+        response=client.post("/repos/resolve-release-target",json={"project_name":"sample","selected_repo":"OrgA/sample","folder":str(tmp_path)})
+    assert response.status_code==409
+    manager.assert_not_called()
+
+
+def test_release_target_multiple_origin_urls_refused(client,tmp_path):
+    import subprocess
+    subprocess.run(["git","init","--template=",str(tmp_path)],check=True,capture_output=True)
+    for url in ("https://github.com/OrgA/sample.git","https://github.com/OrgB/sample.git"):
+        subprocess.run(["git","-C",str(tmp_path),"config","--local","--add","remote.origin.url",url],check=True)
+    with patch.object(app_module,"_load_last_folder",return_value=str(tmp_path)),patch.object(app_module,"GitHubManager") as manager:
+        assert client.post("/repos/resolve-release-target",json={"project_name":"sample","selected_repo":"","folder":str(tmp_path)}).status_code==409
+    manager.assert_not_called()
+
+
+def _account_fixture(client, monkeypatch, tmp_path, *, legacy=True):
+    from account_store import AccountStore
+    store = AccountStore(tmp_path / "secrets")
+    monkeypatch.setattr(app_module, "account_store", store)
+    monkeypatch.setattr(app_module, "_account_epoch", "a" * 32)
+    monkeypatch.setattr(app_module, "_REVIEW_KEY", b"x" * 32)
+    monkeypatch.setattr(app_module, "REPOS_FILE", tmp_path / "saved_repos.json")
+    monkeypatch.setattr(app_module, "LAST_FOLDER_FILE", tmp_path / "last_folder.json")
+    tokens = {name: "dummy_" + name + "_fixture" for name in ("alpha","beta","other")}
+    accounts = {tokens["alpha"]: (101,"alpha"), tokens["beta"]: (202,"beta"), tokens["other"]: (303,"other")}
+    managers = []
+    def factory(*, env_path, token=None):
+        value = (tokens["alpha"] if legacy else "") if token is None else token
+        manager = Mock()
+        manager.token = value
+        def account():
+            if value not in accounts:
+                raise app_module.RepositorySettingsError("Токен не задан.",400)
+            identity, login = accounts[value]
+            return {"id":identity,"login":login}
+        manager.profile_account.side_effect = account
+        managers.append(manager)
+        return manager
+    monkeypatch.setattr(app_module,"GitHubManager",factory)
+    return store,tokens,managers
+
+
+def test_managed_accounts_migrate_switch_remove_and_isolate_library(client,monkeypatch,tmp_path):
+    store,tokens,managers=_account_fixture(client,monkeypatch,tmp_path)
+    legacy=[{"name":"legacy","full_name":"alpha/legacy","url":"https://github.com/alpha/legacy"}]
+    app_module.REPOS_FILE.write_text(json.dumps(legacy))
+    app_module.LAST_FOLDER_FILE.write_text(json.dumps({"folder":str(tmp_path)}))
+    before=client.get("/accounts").json()
+    assert before["managed"] is False
+    client.headers[app_module.ACCOUNT_HEADER]=before["generation"]
+    added=client.post("/accounts/add",json={"token":tokens["beta"],"confirm":True})
+    assert added.status_code==200,added.json()
+    state=added.json()
+    assert state["active"]==202 and {a["login"] for a in state["accounts"]}=={"alpha","beta"}
+    assert all(value not in added.text for value in tokens.values())
+    assert client.get("/profile").status_code==409  # old generation
+    client.headers[app_module.ACCOUNT_HEADER]=state["generation"]
+    assert client.get("/profile").json()["account"]["login"]=="beta"
+    assert client.get("/repos").json()==[]
+    assert client.get("/last-folder").json()=={"folder":None}
+    assert app_module._manager().token==tokens["beta"]
+    app_module._save_repos([{"name":"beta-only"}])
+    switched=client.post("/accounts/switch",json={"id":101,"confirm":True})
+    assert switched.status_code==200,switched.json()
+    client.headers[app_module.ACCOUNT_HEADER]=switched.json()["generation"]
+    assert client.get("/repos").json()==legacy
+    assert client.get("/last-folder").json()=={"folder":str(tmp_path)}
+    assert app_module.REPOS_FILE.read_text()==json.dumps(legacy)
+    assert app_module._manager().token==tokens["alpha"]
+    removed=client.post("/accounts/remove",json={"id":101,"confirm":True})
+    assert removed.status_code==200 and removed.json()["active"] is None
+    client.headers[app_module.ACCOUNT_HEADER]=removed.json()["generation"]
+    assert app_module._manager().token=="" and client.get("/repos").json()==[]
+    assert client.get("/profile").status_code==400
+    assert store.account_directory(101).joinpath("saved_repos.json").exists()
+    assert client.get("/publish/status").json()["job"] is None
+    assert client.get("/publish/status").json()["version"]>=3
+    reopened=type(store)(store.directory)
+    assert reopened.state()["active"] is None
+    assert [row["login"] for row in reopened.state()["accounts"]]==["beta"]
+
+
+def test_account_switch_blocked_during_publication_and_stale_receipt(client,monkeypatch,tmp_path):
+    store,tokens,_=_account_fixture(client,monkeypatch,tmp_path,legacy=False)
+    initial=client.get("/accounts").json()
+    client.headers[app_module.ACCOUNT_HEADER]=initial["generation"]
+    state=client.post("/accounts/add",json={"token":tokens["alpha"],"confirm":True}).json()
+    client.headers[app_module.ACCOUNT_HEADER]=state["generation"]
+    old_key=app_module._REVIEW_KEY
+    job,_,_=app_module.publication_tasks.reserve("e"*32)
+    denied=client.post("/accounts/add",json={"token":tokens["beta"],"confirm":True})
+    assert denied.status_code==409 and app_module._REVIEW_KEY==old_key
+    app_module.publication_tasks.finish(job,"failed","Fixture")
+    assert client.post("/accounts/remove",json={"id":101,"confirm":False}).status_code==400
+    accepted=client.post("/accounts/add",json={"token":tokens["beta"],"confirm":True})
+    assert accepted.status_code==200 and app_module._REVIEW_KEY!=old_key
+    assert client.post("/publish/preflight",json={}).status_code==409
+    client.headers[app_module.ACCOUNT_HEADER]=accepted.json()["generation"]
+    assert client.get("/publish/status").json()["job"] is None
+
+
+def test_account_preferences_persist_and_validate(client,monkeypatch,tmp_path):
+    store,_,_=_account_fixture(client,monkeypatch,tmp_path,legacy=False)
+    assert client.get("/app/preferences").json()=={}
+    settings={"theme":"dark","language":"en"}
+    assert client.post("/app/preferences",json=settings).status_code==200
+    assert type(store)(store.directory).preferences()==settings
+    assert client.post("/app/preferences",json={"theme":"blue","language":"en"}).status_code==400
+    assert store.preferences()==settings
+
+
+def test_account_store_rejects_external_change_and_symlinks(tmp_path):
+    from account_store import AccountStore,AccountError
+    import os
+    store=AccountStore(tmp_path/"secrets")
+    assert store.state() is None
+    other=AccountStore(store.directory)
+    data={"active":101,"accounts":[{"id":101,"login":"alpha","token":"dummy_alpha_fixture"}]}
+    other.save(data)
+    with pytest.raises(AccountError):
+        store.assert_current()
+    if os.name=="posix":
+        assert other.file.stat().st_mode & 0o077==0
+        assert other.directory.stat().st_mode & 0o077==0
+        other.file.chmod(0o644)
+        with pytest.raises(AccountError):
+            AccountStore(other.directory).state()
+        other.file.chmod(0o600)
+        target=tmp_path/"outside"
+        target.write_bytes(b"fixture")
+        other.file.unlink()
+        other.file.symlink_to(target)
+        with pytest.raises(AccountError):
+            AccountStore(other.directory).state()
+        assert target.read_bytes()==b"fixture"
+
+
+def test_managed_account_http_requires_current_generation(client,monkeypatch,tmp_path):
+    store,tokens,_=_account_fixture(client,monkeypatch,tmp_path,legacy=False)
+    assert local_client().get("/accounts").status_code in (401,403)
+    state=client.post("/accounts/add",json={"token":tokens["alpha"],"confirm":True}).json()
+    assert state["active"]==101
+    for path in ("/profile","/repos","/repos/browse-list","/app/preferences","/publish/status"):
+        assert client.get(path).status_code==409
+    client.headers[app_module.ACCOUNT_HEADER]=state["generation"]
+    assert client.get("/profile").status_code==200
+    assert client.post("/save-token",json={"token":tokens["beta"]}).status_code==409
+
+
+def test_repository_browser_api_validates_path_and_is_read_only(client,monkeypatch):
+    manager=Mock()
+    manager.browse_repositories.return_value={"repos":[],"more":False}
+    manager.browse_repository.return_value={"repo":{"full_name":"org/sample"},"view":"files"}
+    monkeypatch.setattr(app_module,"GitHubManager",lambda **kwargs:manager)
+    assert client.get("/repos/browse-list?page=101").status_code==400
+    for path in ("../secret","dir/../secret","dir//file","dir\\file"):
+        assert client.get("/repos/browse",params={"full_name":"org/sample","path":path}).status_code==400
+    manager.browse_repository.assert_not_called()
+    assert client.get("/repos/browse-list?page=2").status_code==200
+    manager.browse_repositories.assert_called_once_with(2)
+    assert client.get("/repos/browse",params={"full_name":"org/sample","branch":"feature/x","path":"src/main.py"}).status_code==200
+    manager.browse_repository.assert_called_once_with("org/sample","feature/x","src/main.py","files")
+    manager.create_and_push_repo.assert_not_called()
+
+
+def test_add_account_reports_legacy_failure_without_replacing_account(client, monkeypatch, tmp_path):
+    store, tokens, _ = _account_fixture(client, monkeypatch, tmp_path)
+    before = client.get("/accounts").json()
+    client.headers[app_module.ACCOUNT_HEADER] = before["generation"]
+    legacy = app_module._manager()
+    legacy.profile_account.side_effect = app_module.RepositorySettingsError("private diagnostic", 401)
+    monkeypatch.setattr(app_module, "_manager", lambda: legacy)
+    checked = client.post("/validate-token", json={"token": tokens["beta"]})
+    assert checked.json()["ok"] is False
+    assert "прежний аккаунт" in checked.json()["message"]
+    response = client.post("/accounts/add", json={"token": tokens["beta"], "confirm": True})
+    assert response.status_code == 401
+    assert "прежний аккаунт" in response.json()["error"]
+    assert "private diagnostic" not in response.text
+    assert store.state() is None
+    assert client.get("/accounts").json()["generation"] == before["generation"]
+
+
+def test_check_then_add_same_legacy_identity_rechecks_without_duplicate_requests(client, monkeypatch, tmp_path):
+    store, tokens, managers = _account_fixture(client, monkeypatch, tmp_path)
+    client.headers[app_module.ACCOUNT_HEADER] = client.get("/accounts").json()["generation"]
+    checked = client.post("/validate-token", json={"token": tokens["alpha"]})
+    assert checked.json()["ok"] is True
+    assert store.state() is None
+    assert sum(m.profile_account.call_count for m in managers) == 1
+    added = client.post("/accounts/add", json={"token": tokens["alpha"], "confirm": True})
+    assert added.status_code == 200
+    assert added.json()["active"] == 101
+    assert sum(m.profile_account.call_count for m in managers) == 2
+
+
+def test_first_account_after_launcher_copied_example(client, monkeypatch, tmp_path):
+    from account_store import AccountStore
+    store = AccountStore(tmp_path / "secrets")
+    monkeypatch.setattr(app_module, "account_store", store)
+    env_path = tmp_path / ".env"
+    original = "GITHUB_TOKEN=ghp_ваш_токен_здесь\n"
+    env_path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(app_module, "ENV_PATH", env_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.delenv("GITHUB_TOKEN")
+    client.headers[app_module.ACCOUNT_HEADER] = client.get("/accounts").json()["generation"]
+    candidate = "dummy_first_fixture"
+    verified = []
+
+    def profile(manager):
+        verified.append(manager.token)
+        return {"id": 101, "login": "fixture-user"}
+
+    monkeypatch.setattr(app_module.GitHubManager, "profile_account", profile)
+    checked = client.post("/validate-token", json={"token": candidate})
+    added = client.post("/accounts/add", json={"token": candidate, "confirm": True})
+    assert checked.json()["ok"] is True
+    assert added.status_code == 200
+    assert verified == [candidate, candidate]
+    assert AccountStore(store.directory).active()["id"] == 101
+    assert env_path.read_text(encoding="utf-8") == original
+
+
+def test_launcher_template_has_no_default_account():
+    from dotenv import dotenv_values
+    assert not dotenv_values(Path(app_module.__file__).parent / ".env.example").get("GITHUB_TOKEN")

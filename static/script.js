@@ -21,6 +21,13 @@
   let pendingConflictJob = null;
   let tokenSaving = false;
   let localBusy = 0;
+  let folderLoading = false;
+  let accountGeneration = null, accountDirectoryState = null, accountChanging = false, accountReady = false;
+  let libraryItems = [], librarySaved = true, browseItems = [], browsePageNumber = 1, browseMore = false;
+  let browseListRequest = 0, browseRequest = 0, browseTarget = null, browseData = null;
+  let currentPage = "homePage", preferenceRequest = 0, preferenceChain = Promise.resolve();
+  let wizardStep = 0, wizardRenderedStep = 0;
+  let uiLanguage = "ru";
   let currentVersion = -1;
   let currentJob = null;
   let startAttempt = null;
@@ -62,6 +69,15 @@
   let assetQueueRevision = 0;
   let loadedAssetNames = new Set();
   let markdownGeneration = 0;
+  let dashOverview = null;
+  let dashReview = null;
+  let dashNotes = null;
+  let dashEvents = [];
+  let account = null, accountRequest = 0, accountLoading = false;
+  let profileReceipt = null, profileBaseline = null, profileRequest = 0, profileLoading = false, profileSaving = false;
+  let autoMerge = null;
+  let mergeState = null;
+  let mergeRequest = 0;
   const PREFLIGHT_TIMEOUT_MS = 60_000;
   const activeStates = new Set(["validating", "running", "cancelling", "committing"]);
   const terminalStates = new Set(["succeeded", "cancelled", "failed", "conflict", "uncertain"]);
@@ -70,11 +86,13 @@
   const isOid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 
   async function api(url, options) {
-    if (!sessionSecret) throw new Error("Откройте интерфейс в окне PortfolioForge.");
+    if (!sessionSecret) throw new Error(translate("Откройте интерфейс в окне PortfolioForge."));
     const target = new URL(url, `${window.location.origin}/`);
-    if (target.origin !== window.location.origin) throw new Error("Недопустимый адрес API.");
+    if (target.origin !== window.location.origin) throw new Error(translate("Недопустимый адрес API."));
     const headers = new Headers(options?.headers);
     headers.set("X-PortfolioForge-Session", sessionSecret);
+    if (accountGeneration) headers.set("X-PortfolioForge-Account", accountGeneration);
+    const generation = accountGeneration;
     const response = await fetch(target, {
       ...options, headers, mode: "same-origin", credentials: "omit", redirect: "error",
       // WebKit serializes POST Origin as "null" under no-referrer.
@@ -82,8 +100,9 @@
       referrerPolicy: "same-origin",
     });
     const data = await response.json();
+    if (generation !== accountGeneration) throw new Error(translate("Аккаунт изменился. Обновите контекст приложения."));
     if (!response.ok) {
-      const error = new Error(data.message || data.error || `Ошибка запроса (${response.status}).`);
+      const error = new Error(data.message || data.error || trFormat("Ошибка запроса ({0}).", response.status));
       if (data.ok === false && isPreflightResult(data)) error.preflight = data;
       error.response = data;
       error.status = response.status;
@@ -103,13 +122,22 @@
     const element = $(id);
     element.hidden = !text;
     element.dataset.state = state;
-    element.textContent = text;
+    uiText(element, text);
+  }
+
+  function uiText(element, text) {
+    if(window.PortfolioForgeI18n) window.PortfolioForgeI18n.put(element, text, uiLanguage);
+    else element.textContent=text;
+  }
+
+  function trFormat(source,...args) {
+    return window.PortfolioForgeI18n?.format(source,args,uiLanguage) ?? source.replace(/\{(\d+)\}/g,(_,i)=>String(args[Number(i)]??""));
   }
 
   function syncControls() {
     const active = isActive(currentJob);
-    const ready = !!sessionSecret;
-    const busy = !ready || localBusy > 0 || currentVersion < 0 || startPending || active;
+    const ready = !!sessionSecret && accountReady && !accountChanging;
+    const busy = !ready || localBusy > 0 || currentVersion < 0 || startPending || active || profileSaving;
     projectButtons.forEach(button => { button.disabled = busy; });
     publishBtn.disabled = busy || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
     publishBtn.disabled ||= reviewRequired && !reviewReceipt;
@@ -122,10 +150,11 @@
     $("changesAllBtn").disabled = $("changesNoneBtn").disabled = !reviewDraft?.partial_allowed || reviewLoading;
     $("loadBranchesBtn").disabled = !ready || branchLoading || startPending || active;
     $("openLibraryBtn").disabled = !ready;
-    $("viewTagsBtn").disabled = !ready;
-    const releaseBlocked = !ready || startPending || active || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
+    $("openTokenModalBtn").disabled = !ready || profileSaving;
+    $("viewTagsBtn").disabled = !ready || tokenSaving || folderLoading;
+    const releaseBlocked = !ready || tokenSaving || startPending || active || profileSaving || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
     $("createReleaseBtn").disabled = releaseBlocked;
-    $("addReleaseBtn").disabled = releaseBlocked;
+    $("addReleaseBtn").disabled = releaseBlocked || releaseResolving || !validReleaseRepo(currentReleaseRepo);
     $("createReleaseConfirmBtn").disabled = releaseBlocked || markdownImports.has("createReleaseBody");
     const changelogReady = !!$("releaseChangelogEditor").dataset.tag;
     $("releaseChangelogSaveBtn").disabled = releaseBlocked || !changelogReady || markdownImports.has("releaseChangelogEditor");
@@ -140,9 +169,23 @@
     $("createGenerateChangelogBtn").disabled = !ready || localBusy > 0 || releaseCreating || markdownImports.has("createReleaseBody");
     syncGenerator();
     $("templatesBtn").disabled = busy || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
+    for (const tile of document.querySelectorAll("[data-stack]")) tile.disabled = $("templatesBtn").disabled;
+    $("mergeBtn").disabled = busy || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
+    syncMerge();
     syncTemplates();
-    $("updatesBtn").disabled = !ready;
-    $("aboutAuthorBtn").disabled = !ready;
+    $("appSettingsBtn").disabled = !sessionSecret;
+    $("accountSwitchBtn").disabled = !sessionSecret || accountChanging;
+    $("openReposBtn").disabled = !ready;
+    $("settingsUpdateBtn").disabled = !ready;
+    $("repoBrowseUse").disabled = busy || !browseData;
+    $("repoBrowseSettings").disabled = !ready || !browseData || overviewWriting;
+    $("repoBrowseBranchGo").disabled = !ready || !browseData;
+    $("repoBrowseRefresh").disabled = !ready;
+    $("repoBrowseMore").disabled = !ready;
+    for (const button of $("accountList").querySelectorAll("button")) button.disabled = accountMutationBlocked();
+    $("openTokenModalBtn").disabled = accountMutationBlocked();
+    $("tokenInput").readOnly=tokenSaving;
+    $("saveTokenBtn").disabled=$("validateTokenBtn").disabled=tokenSaving||accountChanging;
     $("authorOpenBtn").disabled = !ready || authorOpening;
     syncUpdate();
     $("createReleaseCancelBtn").disabled = releaseCreating;
@@ -152,7 +195,7 @@
     $("releaseAssetName").disabled = assetsBlocked || assetQueue.length !== 1;
     document.querySelectorAll("[data-asset-action]").forEach(button => { button.disabled = assetsBlocked; });
     document.querySelectorAll("[data-asset-queue-action]").forEach(button => { button.disabled = releaseWriting || releaseCreating; });
-    $("releaseRefreshBtn").disabled = !ready || releaseWriting || releaseCreating;
+    $("releaseRefreshBtn").disabled = !ready || releaseWriting || releaseCreating || releaseResolving || !validReleaseRepo(currentReleaseRepo);
     $("releaseRepoName").disabled = releaseWriting || releaseCreating;
     document.querySelectorAll("[data-project-dependent]").forEach(button => {
       button.disabled = busy;
@@ -168,12 +211,15 @@
     $("overviewRefreshBtn").disabled = !ready || overviewWriting || overviewLoading;
     cancelBtn.hidden = !active;
     cancelBtn.disabled = !active || !currentJob.cancellable || cancelRequest === currentJob.id;
-    cancelBtn.textContent = currentJob?.state === "committing" ? "Отмена недоступна: операция на GitHub" :
-      currentJob?.state === "cancelling" ? "Отмена запрошена…" : "Отменить публикацию";
+    cancelBtn.textContent = currentJob?.state === "committing" ? translate("Отмена недоступна: операция на GitHub") :
+      currentJob?.state === "cancelling" ? translate("Отмена запрошена…") : translate("Отменить публикацию");
     const publishing = active || startPending;
     $("publishSpinner").hidden = !publishing;
     $("progressSection").hidden = !publishing;
-    publishBtn.querySelector("span").textContent = publishing ? "Публикуем…" : "Опубликовать на GitHub";
+    publishBtn.querySelector("span").textContent = publishing ? translate("Публикуем…") : translate("Опубликовать на GitHub");
+    syncWizard();
+    renderDashboard();
+    syncProfile();
   }
 
   function working(busy) {
@@ -183,20 +229,21 @@
 
   function showReadme(text, label) {
     readme = text;
-    $("readmeState").textContent = label || "Сгенерируем из данных проекта";
+    uiText($("readmeState"),label || "Сгенерируем из данных проекта");
     invalidatePreflight();
   }
 
   function progress(percent, label) {
     $("progressBar").value = percent;
-    $("progressLabel").textContent = label;
+    $("wizardPercent").textContent = percent + "%";
+    uiText($("progressLabel"),label);
   }
 
   function addLog(text, jobId) {
     const logs = $("logsContainer");
     const line = document.createElement("div");
     if (jobId) line.dataset.jobId = jobId;
-    line.textContent = text;
+    uiText(line,text);
     logs.append(line);
     if (logs.childElementCount > 200) logs.firstElementChild.remove();
     logs.scrollTop = logs.scrollHeight;
@@ -206,7 +253,7 @@
     if (!frame || frame.type !== "publication" || !Number.isSafeInteger(frame.version) ||
         frame.version < 0) return false;
     const job = frame.job;
-    if (job === null) return frame.version === 0;
+    if (job === null) return true;
     return job && frame.version > 0 && isId(job.id) &&
       (job.request_id === null || isId(job.request_id)) &&
       (activeStates.has(job.state) || terminalStates.has(job.state)) &&
@@ -236,6 +283,7 @@
     if (frame.version <= currentVersion) return true;
     const job = frame.job;
     const newJob = job?.id !== currentJob?.id;
+    const previousState = currentJob?.state;
     currentVersion = frame.version;
     currentJob = job;
     if (job && startAttempt && job.request_id === startAttempt.requestId) {
@@ -250,6 +298,8 @@
       $("logsContainer").querySelectorAll("[data-job-id]").forEach(line => line.remove());
     }
     if (job) {
+      if (isActive(job)) wizardStep = 4;
+      else if (newJob || previousState !== job.state || wizardStep === 4) wizardStep = 5;
       progress(job.percent, job.message);
       const state = job.state === "succeeded" ? "ok" :
         ["failed", "conflict", "uncertain"].includes(job.state) ? "error" : "info";
@@ -269,7 +319,7 @@
           pendingConflictJob = job.id;
           $("pushConflictForceBtn").disabled =
             !!pendingPublishData.review || !pendingPublishData.update_if_exists || !isOid(job.expected_remote_oid);
-          $("pushConflictMessage").textContent = job.message;
+          uiText($("pushConflictMessage"),job.message);
           if (!$("pushConflictModal").open) $("pushConflictModal").showModal();
         }
       }
@@ -310,13 +360,16 @@
   }
 
   function connectLogs() {
-    const socket = new WebSocket(`ws://${location.host}/ws/logs`, ["portfolioforge.v1", sessionSecret]);
+    if (!accountReady || accountChanging || logsSocket) return;
+    const protocols = ["portfolioforge.v1", sessionSecret];
+    if (accountGeneration) protocols.push(accountGeneration);
+    const socket = new WebSocket(`ws://${location.host}/ws/logs`, protocols);
     logsSocket = socket;
     const status = $("wsStatus");
     socket.onopen = () => {
       if (logsSocket !== socket) return;
       status.dataset.state = "ok";
-      status.lastElementChild.textContent = "Подключён";
+      status.lastElementChild.textContent = translate("Подключён");
       refreshPublication();
     };
     socket.onmessage = ({ data }) => {
@@ -334,7 +387,7 @@
       if (logsSocket !== socket) return;
       logsSocket = null;
       status.dataset.state = "error";
-      status.lastElementChild.textContent = "Переподключение…";
+      status.lastElementChild.textContent = translate("Переподключение…");
       refreshPublication();
       setTimeout(() => { if (!logsSocket) connectLogs(); }, 3000);
     };
@@ -344,29 +397,30 @@
     branchRequest++;
     branchLoading = false;
     const select = $("existingBranches");
-    select.replaceChildren(new Option("Выберите существующую ветку", ""));
+    select.replaceChildren(new Option(translate("Выберите существующую ветку"), ""));
     select.hidden = true;
-    $("branchHint").textContent = "Введите новую ветку или загрузите существующие.";
+    $("branchHint").textContent = translate("Введите новую ветку или загрузите существующие.");
     syncControls();
   }
 
   async function loadBranches() {
     if ($("loadBranchesBtn").disabled) return;
     const name = $("projectName").value.trim();
+    const target = selectedRepo;
     if (!/^[A-Za-z0-9_.-]{1,100}$/.test(name)) {
-      $("branchHint").textContent = "Сначала укажите корректное имя репозитория.";
+      $("branchHint").textContent = translate("Сначала укажите корректное имя репозитория.");
       return;
     }
     resetBranches();
     const request = ++branchRequest;
     branchLoading = true;
     syncControls();
-    $("branchHint").textContent = "Получаем ветки…";
+    $("branchHint").textContent = translate("Получаем ветки…");
     try {
-      const { branches } = await api(`/repos/branches?name=${encodeURIComponent(name)}`);
-      if (request !== branchRequest || name !== $("projectName").value.trim()) return;
+      const { branches } = await api(`/repos/branches?name=${encodeURIComponent(name)}`+(target?"&full_name="+encodeURIComponent(target):""));
+      if (request !== branchRequest || name !== $("projectName").value.trim() || target!==selectedRepo) return;
       if (!Array.isArray(branches) || !branches.every(branch => typeof branch === "string")) {
-        throw new Error("Некорректный список веток.");
+        throw new Error(translate("Некорректный список веток."));
       }
       const select = $("existingBranches");
       for (const branch of [...new Set(branches)]) {
@@ -374,8 +428,8 @@
       }
       select.hidden = branches.length === 0;
       $("branchHint").textContent = branches.length
-        ? "Выберите ветку из списка или введите новую вручную."
-        : "Существующие ветки не найдены. Можно ввести новую.";
+        ? translate("Выберите ветку из списка или введите новую вручную.")
+        : translate("Существующие ветки не найдены. Можно ввести новую.");
     } catch (error) {
       if (request === branchRequest) $("branchHint").textContent = error.message;
     } finally {
@@ -406,25 +460,34 @@
 
   async function selectFolder() {
     if ($("selectFolderBtn").disabled) return;
+    folderLoading = true;
     working(true);
     message("publishMessage", "");
     try {
       const { path, repo_name, warning } = await post("/select-folder");
       if (!path || path === folder) return;
       folder = path;
+      dashOverview = null;
+      dashNotes = null;
       $("folderPath").textContent = path;
       invalidatePreflight();
       showReadme(null);
-      selectedRepo = null;
+      // Keep an explicitly selected GitHub repository only when the
+      // newly chosen local directory names that same project.
+      if (!repo_name || !selectedRepo || selectedRepo.split("/").at(-1).toLowerCase() !== repo_name.toLowerCase()) {
+        selectedRepo = null;
+      }
       resetBranches();
       if (repo_name) {
         $("projectName").value = repo_name;
       }
       await loadProjectReadme(path);
+      if (selectedRepo) refreshHomeOverview(selectedRepo);
       if (warning) message("publishMessage", warning, "info");
     } catch (error) {
       message("publishMessage", error.message, "error");
     } finally {
+      folderLoading = false;
       working(false);
     }
   }
@@ -437,13 +500,18 @@
   function validProject() {
     const name = $("projectName");
     name.value = name.value.trim();
-    return name.reportValidity() && $("demoLink").reportValidity();
+    if (!name.validity.valid) { setWizardStep(0); return name.reportValidity(); }
+    const demo = $("demoLink");
+    if (!demo.validity.valid) { setWizardStep(1); return demo.reportValidity(); }
+    return true;
   }
 
   function basePublishData() {
     return {
       ...projectData(), folder_path: folder,
       update_if_exists: $("updateExisting").checked, readme_content: readme,
+      ...(validReleaseRepo(selectedRepo) ? {repository: selectedRepo} : {}),
+      ...(autoMerge ? {auto_merge: autoMerge} : {}),
     };
   }
 
@@ -459,11 +527,13 @@
 
   function preflightStatus(text, state = "info") {
     preflightResult.dataset.state = state;
-    preflightResult.textContent = text;
+    uiText(preflightResult,text);
   }
 
   function invalidatePreflight() {
     projectRevision++;
+    dashReview = null;
+    autoMerge = null;
     reviewReceipt = null;
     if (reviewRequired) {
       reviewDraft = null;
@@ -478,6 +548,7 @@
     if (preflightResult.hasChildNodes()) {
       preflightStatus("Данные проекта изменились. Повторите проверку.");
     }
+    renderDashboard();
   }
 
   function isPreflightResult(data) {
@@ -493,7 +564,7 @@
       : "Проверка не пройдена. Публикация заблокирована.",
       allowed ? (data.warnings.length ? "warning" : "ok") : "error");
     for (const [items, label, type] of [
-      [data.errors, "Ошибки", "errors"], [data.warnings, "Предупреждения", "warnings"],
+      [data.errors, translate("Ошибки"), "errors"], [data.warnings, translate("Предупреждения"), "warnings"],
     ]) {
       if (!items.length) continue;
       const group = document.createElement("div");
@@ -503,12 +574,14 @@
       const list = document.createElement("ul");
       for (const item of items) {
         const li = document.createElement("li");
-        li.textContent = item;
+        uiText(li,item);
         list.append(li);
       }
       group.append(title, list);
       preflightResult.append(group);
     }
+    recordDashboardEvent(allowed ? "Проверка проекта пройдена" : "Проверка проекта выявила ошибки");
+    renderDashboard();
     return allowed;
   }
 
@@ -525,7 +598,7 @@
       // result of a publication or external GitHub operation from a timeout.
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error("Проверка не завершилась за 60 секунд. Публикация заблокирована. Повторите проверку или исключите ненужные файлы."));
+          reject(new Error(translate("Проверка не завершилась за 60 секунд. Публикация заблокирована. Повторите проверку или исключите ненужные файлы.")));
           controller.abort();
         }, PREFLIGHT_TIMEOUT_MS);
       });
@@ -536,7 +609,7 @@
         preflightStatus("Данные проекта изменились. Повторите проверку.");
         return false;
       }
-      if (!isPreflightResult(result)) throw new Error("Некорректный ответ проверки проекта.");
+      if (!isPreflightResult(result)) throw new Error(translate("Некорректный ответ проверки проекта."));
       return renderPreflight(result);
     } catch (error) {
       if (!snapshotIsCurrent(data, revision)) {
@@ -570,9 +643,16 @@
     else link.removeAttribute("href");
   }
 
+  $("goToRepoBtn").addEventListener("click", event => {
+    event.preventDefault();
+    const url=githubUrl(event.currentTarget.href);
+    const target=url?new URL(url).pathname.replace(/^\/|\/$/g,""):"";
+    if(validReleaseRepo(target))openBrowse(target);
+  });
+
   async function publish(event) {
     event.preventDefault();
-    if (publishBtn.disabled) return;
+    if (publishBtn.disabled || wizardStep !== 3 || currentPage !== "homePage") return;
     message("publishMessage", "");
     await publishChecked(publishData(), projectRevision);
   }
@@ -615,19 +695,19 @@
       name.textContent = file.path;
       const meta = document.createElement("span");
       meta.className = "hint";
-      const size = value => value === null ? "—" : value.toLocaleString("ru-RU") + " Б";
-      meta.textContent = ({added: "Добавлен", modified: "Изменён", deleted: "Удалён"})[file.status] +
-        " · " + size(file.old_size) + " → " + size(file.new_size) + (file.binary ? " · Бинарный" : "");
+      const size = value => value === null ? "—" : value.toLocaleString("ru-RU") + translate(" Б");
+      meta.textContent = ({added: translate("Добавлен"), modified: translate("Изменён"), deleted: translate("Удалён")})[file.status] +
+        " · " + size(file.old_size) + " → " + size(file.new_size) + (file.binary ? translate(" · Бинарный") : "");
       name.append(meta);
       label.append(check, name);
       const diff = repoAction("Diff", () => {
         $("changesDiffTitle").textContent = "Git Diff — " + file.path;
-        $("changesDiff").textContent = file.diff ?? (file.binary ? "Бинарный файл." : "Текстовый diff недоступен или ограничен.");
+        $("changesDiff").textContent = file.diff ?? (file.binary ? translate("Бинарный файл.") : translate("Текстовый diff недоступен или ограничен."));
       });
       row.append(label, diff);
       list.append(row);
     }
-    if (!filtered.length) list.textContent = reviewDraft.files.length ? "Нет совпадений." : "Нет изменений файлов.";
+    if (!filtered.length) list.textContent = reviewDraft.files.length ? translate("Нет совпадений.") : translate("Нет изменений файлов.");
     $("changesPage").textContent = `${reviewPage + 1} / ${pages}`;
     $("changesPrevBtn").disabled = reviewPage === 0;
     $("changesNextBtn").disabled = reviewPage + 1 >= pages;
@@ -635,7 +715,7 @@
   }
 
   function updateReviewCount() {
-    $("changesCount").textContent = `Выбрано: ${reviewChosen.size} из ${reviewDraft?.files.length || 0}`;
+    $("changesCount").textContent = trFormat("Выбрано: {0} из {1}", reviewChosen.size, reviewDraft?.files.length || 0);
     syncControls();
   }
 
@@ -653,10 +733,11 @@
     reviewController = controller;
     reviewLoading = true;
     $("changesContent").hidden = true;
+    $("changesMergeInfo").hidden = true;
     $("changesSearch").value = "";
     $("changesConfirmHistory").checked = false;
     $("changesDiffTitle").textContent = "Git Diff";
-    $("changesDiff").textContent = "Выберите файл для просмотра.";
+    $("changesDiff").textContent = translate("Выберите файл для просмотра.");
     $("changesModal").showModal();
     message("reviewSummary", "Просмотр изменений не подтверждён.");
     message("changesResult", "Проверяем содержимое и сравниваем снимок…");
@@ -666,25 +747,42 @@
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
-          reject(new Error("Просмотр не завершился. Закройте окно и повторите после завершения проверки."));
+          reject(new Error(translate("Просмотр не завершился. Закройте окно и повторите после завершения проверки.")));
         }, 180000);
       });
       const result = await Promise.race([post("/publish/preview", data, {signal: controller.signal}), deadline]);
       if (request !== reviewRequest || revision !== projectRevision || !$("changesModal").open) return;
-      if (!validReview(result)) throw new Error("Некорректный ответ просмотра изменений.");
+      if (!validReview(result)) throw new Error(translate("Некорректный ответ просмотра изменений."));
+      if (data.auto_merge) {
+        if (result.partial_allowed || !result.history_transfer || !validMergeConflicts(result.merge_conflicts) ||
+            !(result.merge_base === null || isOid(result.merge_base))) throw new Error(translate("Некорректный результат слияния."));
+        $("changesMergeInfo").hidden = false;
+        $("changesMergeBase").textContent = translate("Общая база: ") + (result.merge_base?.slice(0,12) || translate("нет (независимые истории)"));
+        renderMergeList("changesMergeConflicts", result.merge_conflicts, conflictLabel, translate("Конфликтов нет."));
+      }
       reviewDraft = result;
       reviewDraftRevision = revision;
+      dashReview = {revision, total: result.files.length, added: 0, modified: 0, deleted: 0};
+      for (const file of result.files) dashReview[file.status]++;
+      recordDashboardEvent(translate("Просмотр изменений: ") + dashReview.total + translate(" файлов"));
       reviewChosen = new Set(result.files.map(file => file.id));
       $("changesTarget").textContent = result.repository + " · " + data.branch +
-        (result.target ? " · База " + result.target.slice(0, 12) : " · Целевая ветка отсутствует");
+        (result.target ? translate(" · База ") + result.target.slice(0, 12) : translate(" · Целевая ветка отсутствует"));
       $("changesRestriction").textContent = result.partial_allowed
-        ? "Можно выбрать файлы. Содержимое и целевая ревизия будут проверены повторно перед отправкой."
-        : "Выбор отдельных файлов небезопасен для этой истории или слияния. Доступна отправка всех изменений.";
+        ? translate("Можно выбрать файлы. Содержимое и целевая ревизия будут проверены повторно перед отправкой.")
+        : translate("Выбор отдельных файлов небезопасен для этой истории или слияния. Доступна отправка всех изменений.");
       $("changesContent").hidden = false;
       message("changesResult", "");
       renderReviewList();
     } catch (error) {
-      if (request === reviewRequest && $("changesModal").open) message("changesResult", error.message, "error");
+      if (request === reviewRequest && $("changesModal").open) {
+        message("changesResult", error.message, "error");
+        if (data.auto_merge && validMergeConflicts(error.response?.merge_conflicts)) {
+          $("changesMergeInfo").hidden = false;
+          $("changesMergeBase").textContent = translate("Слияние не подтверждено.");
+          renderMergeList("changesMergeConflicts", error.response.merge_conflicts, conflictLabel, translate("Результат недоступен."));
+        }
+      }
     } finally {
       clearTimeout(timer);
       if (request === reviewRequest) {
@@ -725,14 +823,16 @@
     reviewReceipt = {stamp: reviewDraft.stamp, proof: reviewDraft.proof, expires: reviewDraft.expires,
                      selected: [...reviewChosen].sort(), confirm_history: $("changesConfirmHistory").checked};
     projectRevision++;
+    if (dashReview) dashReview.revision = projectRevision;
     preflightStatus("Выбор файлов изменён. Перед отправкой снимок проверяется повторно.");
-    message("reviewSummary", `Подтверждено файлов: ${reviewChosen.size} из ${reviewDraft.files.length}.`, "ok");
+    message("reviewSummary", trFormat("Подтверждено файлов: {0} из {1}.", reviewChosen.size, reviewDraft.files.length), "ok");
     $("changesModal").close();
     syncControls();
   });
   activate("changesResetBtn", () => {
-    if (!confirm("Отказаться от выборочной отправки? Будет использоваться обычная публикация всего проекта.")) return;
+    if (!confirm(translate("Отказаться от выборочной отправки? Будет использоваться обычная публикация всего проекта."))) return;
     reviewRequired = false;
+    autoMerge = null;
     reviewReceipt = null;
     invalidatePreflight();
     message("reviewSummary", "");
@@ -742,6 +842,11 @@
 
   async function publishChecked(data, revision) {
     if (publishBtn.disabled) return;
+    if(data.repository && account && data.repository.split("/")[0].toLowerCase()!==account.login.toLowerCase() && !data.review) {
+      message("publishMessage", "Для репозитория другого владельца подтвердите просмотр изменений.", "error");
+      return;
+    }
+    setWizardStep(3);
     let attempt;
     working(true);
     try {
@@ -750,6 +855,7 @@
       if (!validProject() || !folder) {
         if (!folder) {
           message("publishMessage", "Выберите папку с проектом.", "error");
+          setWizardStep(0);
           $("selectFolderBtn").focus();
         }
         return;
@@ -763,14 +869,14 @@
       startPending = true;
       clearConflict();
       clearPublished();
-      progress(0, "Подготовка публикации…");
+      progress(0, translate("Подготовка публикации…"));
       message("publishMessage", "Запускаем публикацию…");
     } finally {
       working(false);
     }
     try {
       const frame = await post("/publish", { ...data, request_id: attempt.requestId });
-      if (!applyPublication(frame)) throw new Error("Запуск не подтверждён сервером.");
+      if (!applyPublication(frame)) throw new Error(translate("Запуск не подтверждён сервером."));
       if (startAttempt === attempt) {
         startPending = false;
         syncControls();
@@ -841,49 +947,160 @@
 
   function tokenStatus(ok, text) {
     $("tokenStatus").dataset.state = ok ? "ok" : "error";
-    $("tokenStatusText").textContent = text;
+    uiText($("tokenStatusText"),text);
   }
 
-  async function checkToken() {
+  function accountMutationBlocked() {
+    return !sessionSecret || !accountReady || accountChanging || tokenSaving || localBusy>0 ||
+      startPending || isActive(currentJob) || releaseCreating || releaseWriting ||
+      libraryWriting || overviewWriting || profileSaving || mergeState?.applying || mergeState?.picking ||
+      templateState?.saving || templateState?.picking || updateState?.downloading || reviewLoading ||
+      accountLoading || branchLoading || overviewLoading || profileLoading || releaseResolving ||
+      markdownImports.size>0;
+  }
+
+  function validAccountDirectory(data) {
+    return data && typeof data.managed==="boolean" && /^[a-f0-9]{32}$/.test(data.generation) &&
+      Array.isArray(data.accounts) && data.accounts.length<=32 &&
+      data.accounts.every(row=>validAccount(row)) &&
+      (data.active===null || data.accounts.some(row=>row.id===data.active));
+  }
+
+  function renderAccountList() {
+    const list=$("accountList");list.replaceChildren();
+    const state=accountDirectoryState;
+    if(!state?.managed) {
+      const line=document.createElement("p");line.className="hint";
+      line.textContent=account?("@"+account.login+" · "+translate("Активный аккаунт")):translate("Аккаунты ещё не добавлены.");
+      list.append(line);
+      if(account) {
+        const hint=document.createElement("p");hint.className="hint";
+        hint.textContent=translate("При добавлении аккаунта прежний подтверждённый аккаунт и библиотека будут перенесены. Исходные данные сохранятся.");
+        list.append(hint);
+      }
+      return;
+    }
+    if(!state.accounts.length) {const line=document.createElement("p");line.className="hint";line.textContent=translate("Аккаунты ещё не добавлены.");list.append(line);}
+    for(const row of state.accounts) {
+      const active=row.id===state.active, item=document.createElement("div");item.className="account-row";
+      if(active)item.setAttribute("aria-current","true");
+      const info=document.createElement("div"),name=document.createElement("strong"),status=document.createElement("p");
+      name.textContent="@"+row.login;status.className="hint";
+      status.textContent=translate(active?(account?.id===row.id?"Активный · авторизован":"Активный · требуется проверка"):"Сохранён · проверка при переключении");
+      info.append(name,status);
+      const actions=document.createElement("div");actions.className="account-actions";
+      if(!active)actions.append(repoAction(translate("Переключить"),()=>changeAccount("switch",row.id,row.login)));
+      actions.append(repoAction(translate("Удалить аккаунт"),()=>changeAccount("remove",row.id,row.login)));
+      for(const button of actions.querySelectorAll("button"))button.disabled=accountMutationBlocked();
+      item.append(info,actions);list.append(item);
+    }
+  }
+
+  function clearAccountContext() {
+    accountRequest++;account=null;accountLoading=false;
+    profileRequest++;profileReceipt=null;profileBaseline=null;profileLoading=false;
+    $("profileReadmeEditor").value="";$("profilePreview").srcdoc="";
+    overviewRequest++;overviewData=null;overviewTarget=null;overviewLoading=false;homeOverviewRequest++;
+    libraryRequest++;libraryItems=[];$("libraryReposList").replaceChildren();
+    browseListRequest++;browseRequest++;browseItems=[];browseTarget=null;browseData=null;
+    $("repoBrowseList").replaceChildren();$("repoBrowseContent").hidden=true;$("repoBrowseFileText").textContent="";
+    readmeRequest++;selectedRepo=null;folder="";importedMetadata={};
+    for(const id of projectFields)$(id).value="";
+    $("folderPath").textContent=translate("Папка не выбрана");$("repoBranch").value="main";
+    $("publishForm").repoVisibility.value="public";$("updateExisting").checked=false;
+    $("readmeEditor").value="";showReadme(null);resetBranches();
+    dashOverview=null;dashNotes=null;dashReview=null;dashEvents=[];renderDashboardEvents();
+    reviewRequired=false;reviewReceipt=null;reviewDraft=null;reviewRequest++;
+    reviewController?.abort();reviewController=null;reviewLoading=false;autoMerge=null;
+    generatorRequest++;generator=null;templateRequest++;templateState=null;mergeRequest++;mergeState=null;
+    releaseTarget=null;invalidateReleaseTarget();$("releaseRepoName").value="";
+    $("createReleaseBody").value="";$("createReleaseTag").value="";
+    clearConflict();clearPublished();startAttempt=null;startPending=false;currentVersion=-1;currentJob=null;
+    wizardStep=0;
+    $("logsContainer").replaceChildren();$("progressSection").hidden=true;cancelBtn.hidden=true;
+    preflightResult.replaceChildren();delete preflightResult.dataset.state;
+    message("publishMessage","");message("reviewSummary","");
+    renderAccount();syncControls();
+  }
+
+  function disconnectLogs() {
+    const previous=logsSocket;logsSocket=null;
+    if(previous)previous.close();
+  }
+
+  async function initializeAccounts() {
     try {
-      const result = await post("/validate-token", { token: "" });
-      tokenStatus(result.ok, result.ok ? "GitHub подключён" : "GitHub не подключён");
-    } catch {
-      tokenStatus(false, "Не удалось проверить GitHub");
+      const state=await api("/accounts");
+      if(!validAccountDirectory(state))throw new Error(translate("Не удалось подтвердить контекст аккаунтов."));
+      accountGeneration=state.generation;accountDirectoryState=state;accountReady=true;
+      renderAccountList();syncControls();
+      restoreLastFolder();connectLogs();loadAccount();refreshPublication();loadPreferences();
+      const generation=accountGeneration;
+      api("/last-published").then(({url})=>{
+        if(generation===accountGeneration&&!currentJob&&!startPending&&currentVersion<=0)showRepoLink(url);
+      }).catch(()=>{});
+    } catch(error) {
+      message("accountListResult",error.message,"error");
+      message("accountResult",error.message,"error");
+      accountReady=false;syncControls();
+    }
+  }
+
+  async function changeAccount(action,value,login="") {
+    if(accountMutationBlocked())return;
+    const prompt=action==="remove"?translate("Удалить сохранённые учётные данные аккаунта? Репозитории на GitHub и локальная библиотека не удаляются."):
+      translate("Подтвердите смену аккаунта. Текущий черновик формы и неподтверждённые операции будут сброшены.");
+    if(!confirm((login?"@"+login+" · ":"")+prompt))return;
+    accountChanging=true;tokenSaving=action==="add";syncControls();
+    message("accountListResult","Проверяем аккаунт…");
+    if(action==="add")message("tokenResult","Проверяем токен…");
+    // Discard any queued renderer requests from the old generation.
+    disconnectLogs();
+    let changed=false;
+    try {
+      const body=action==="add"?{token:value,confirm:true}:{id:value,confirm:true};
+      const state=await post("/accounts/"+action,body);
+      if(state.ok!==true||!validAccountDirectory(state))throw new Error(translate("Смена аккаунта не подтверждена."));
+      accountGeneration=state.generation;accountDirectoryState=state;
+      changed=true;
+      if(action==="add"){$("tokenInput").value="";$("tokenModal").close();}
+      message("accountListResult","Аккаунты обновлены.","ok");
+    } catch(error) {
+      // A lost response may follow a committed credential change; bootstrap
+      // authoritative state instead of resending the mutation.
+      try {
+        const state=await api("/accounts");
+        if(!validAccountDirectory(state))throw new Error(translate("Контекст не подтверждён."));
+        changed=state.generation!==accountGeneration;
+        accountGeneration=state.generation;accountDirectoryState=state;
+        if(changed&&action==="add"){$("tokenInput").value="";$("tokenModal").close();}
+      } catch {
+        accountReady=false;changed=true;
+      }
+      message("accountListResult",error.message,"error");
+      if(action==="add"&&$("tokenModal").open) message("tokenResult",error.message,"error");
+    } finally {
+      if(changed)clearAccountContext();
+      accountChanging=false;tokenSaving=false;renderAccountList();syncControls();
+      if(accountReady){
+        connectLogs();refreshPublication();loadAccount();
+        if(changed)restoreLastFolder();
+      }
     }
   }
 
   async function submitToken(save) {
-    const token = $("tokenInput").value.trim();
-    if (!token) {
-      message("tokenResult", "Введите токен GitHub.", "error");
-      return;
-    }
-    const controls = [$("tokenInput"), $("validateTokenBtn"), $("saveTokenBtn")];
-    if (save) {
-      tokenSaving = true;
-      invalidatePreflight();
-    }
-    controls.forEach((control) => { control.disabled = true; });
-    message("tokenResult", "Проверяем токен…");
+    const value=$("tokenInput").value.trim();
+    if(!value){message("tokenResult","Введите токен GitHub.","error");return;}
+    if(save){await changeAccount("add",value);return;}
+    const controls=[$("tokenInput"),$("validateTokenBtn"),$("saveTokenBtn")];
+    controls.forEach(control=>control.disabled=true);
+    message("tokenResult","Проверяем токен…");
     try {
-      const action = save ? "save" : "validate";
-      const data = await post(`/${action}-token`, { token });
-      message("tokenResult", data.message, data.ok ? "ok" : "error");
-      if (save && data.ok) {
-        $("tokenInput").value = "";
-        tokenStatus(true, "GitHub подключён");
-        resetBranches();
-      }
-    } catch (error) {
-      message("tokenResult", error.message, "error");
-    } finally {
-      if (save) {
-        tokenSaving = false;
-        invalidatePreflight();
-      }
-      controls.forEach((control) => { control.disabled = false; });
-    }
+      const data=await post("/validate-token",{token:value});
+      message("tokenResult",data.message,data.ok?"ok":"error");
+    } catch(error){message("tokenResult",error.message,"error");}
+    finally{controls.forEach(control=>control.disabled=false);}
   }
 
   function githubUrl(value) {
@@ -907,6 +1124,8 @@
     if ($("selectFolderBtn").disabled) return;
     readmeRequest++;
     importedMetadata = {};
+    dashOverview = null;
+    dashNotes = null;
     selectedRepo = repo.full_name || null;
     $("projectName").value = repo.name || "";
     $("description").value = repo.description || "";
@@ -915,12 +1134,14 @@
     $("publishForm").repoVisibility.value = repo.private ? "private" : "public";
     $("updateExisting").checked = false;
     folder = "";
-    $("folderPath").textContent = "Папка не выбрана";
+    $("folderPath").textContent = translate("Папка не выбрана");
     resetBranches();
     showReadme(null);
     message("publishMessage", "");
-    $("libraryDrawer").close();
+    showHome();
+    setWizardStep(0);
     $("projectName").focus();
+    if(selectedRepo) refreshHomeOverview(selectedRepo);
   }
 
   async function libraryWrite(operation) {
@@ -958,23 +1179,14 @@
       description.className = "hint";
       description.textContent = repo.description || "";
       actions.className = "repo-actions";
-      const url = githubUrl(repo.url);
-      if (url) {
-        const link = document.createElement("a");
-        link.className = "button";
-        link.href = url;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.textContent = "Открыть на GitHub";
-        actions.append(link);
-      }
-      const fill = repoAction("Заполнить форму", () => fillProject(repo));
+      if (canonical) actions.append(repoAction(translate("Открыть репозиторий"), () => openBrowse(canonical)));
+      const fill = repoAction(translate("Заполнить форму"), () => fillProject(repo));
       fill.dataset.projectDependent = "true";
       actions.append(fill);
-      if (canonical) actions.append(repoAction("Обзор", () => openRepoOverview(canonical)));
+      if (canonical) actions.append(repoAction(translate("Обзор"), () => openRepoOverview(canonical)));
       if (saved) {
-        const removeLocal = repoAction("Удалить из библиотеки", () => libraryWrite(async () => {
-          if (!confirm(`Удалить «${name}» из библиотеки?`)) return;
+        const removeLocal = repoAction(translate("Удалить из библиотеки"), () => libraryWrite(async () => {
+          if (!confirm(trFormat("Удалить «{0}» из библиотеки?", name))) return;
           try {
             await api(canonical ? `/repos?full_name=${encodeURIComponent(canonical)}` : `/repos/${encodeURIComponent(name)}`, { method: "DELETE" });
             await loadRepos(true);
@@ -984,8 +1196,8 @@
         }));
         removeLocal.dataset.libraryWrite = "true";
         actions.append(removeLocal);
-        const removeRemote = repoAction("Удалить с GitHub", () => libraryWrite(async () => {
-          if (!confirm(`Удалить репозиторий «${name}» с GitHub? Это действие нельзя отменить.`)) return;
+        const removeRemote = repoAction(translate("Удалить с GitHub"), () => libraryWrite(async () => {
+          if (!confirm(trFormat("Удалить репозиторий «{0}» с GitHub? Это действие нельзя отменить.", name))) return;
           try {
             await api(`/repos?full_name=${encodeURIComponent(canonical)}&remote=true`, { method: "DELETE" });
             await loadRepos(true);
@@ -1004,6 +1216,8 @@
 
   async function loadRepos(saved) {
     const request = ++libraryRequest;
+    libraryItems = [];
+    librarySaved = saved;
     $("libraryReposList").replaceChildren();
     $("loadSavedReposBtn").setAttribute("aria-pressed", String(saved));
     $("loadUserReposBtn").setAttribute("aria-pressed", String(!saved));
@@ -1012,7 +1226,11 @@
       const result = await api(saved ? "/repos" : "/user-repos");
       if (request !== libraryRequest) return;
       message("libraryResult", "");
-      renderRepos(saved ? result : result.repos, saved);
+      const items = saved ? result : result.repos;
+      if (!Array.isArray(items)) throw new Error(translate("Некорректный список репозиториев."));
+      libraryItems = items;
+      librarySaved = saved;
+      applyLibraryFilter();
     } catch (error) {
       if (request === libraryRequest) message("libraryResult", error.message, "error");
     }
@@ -1022,16 +1240,17 @@
     if (!repo || !Number.isSafeInteger(repo.id) || repo.id <= 0 ||
         typeof repo.full_name !== "string" || repo.full_name.toLowerCase() !== overviewTarget.toLowerCase() ||
         !repo.settings || !Array.isArray(repo.settings.topics)) {
-      throw new Error("Некорректный ответ обзора.");
+      throw new Error(translate("Некорректный ответ обзора."));
     }
     overviewData = repo;
+    dashOverview = repo;
     const settings = repo.settings;
     $("overviewRepoName").textContent = repo.full_name;
-    $("overviewDescription").textContent = settings.description || "Описание не указано.";
+    $("overviewDescription").textContent = settings.description || translate("Описание не указано.");
     const stats = $("overviewStats");
     stats.replaceChildren();
-    for (const [label, value] of [["Звёзды", repo.stars], ["Форки", repo.forks],
-          ["Issues (поиск)", repo.open_issues], ["Размер, КиБ", repo.size_kib]]) {
+    for (const [label, value] of [[translate("Звёзды"), repo.stars], [translate("Форки"), repo.forks],
+          [translate("Issues (поиск)"), repo.open_issues], [translate("Размер, КиБ"), repo.size_kib]]) {
       const card = document.createElement("div");
       card.className = "overview-stat";
       const number = document.createElement("strong"), caption = document.createElement("span");
@@ -1041,24 +1260,25 @@
       card.append(number, caption);
       stats.append(card);
     }
-    $("overviewVisibility").textContent = ({private: "Закрытый", public: "Публичный", internal: "Внутренний"})[repo.visibility] || "Не указана";
-    $("overviewLanguage").textContent = repo.language || "Не указан";
-    $("overviewBranch").textContent = settings.default_branch || "Нет ветки";
+    $("overviewVisibility").textContent = ({private: translate("Закрытый"), public: translate("Публичный"), internal: translate("Внутренний")})[repo.visibility] || translate("Не указана");
+    $("overviewLanguage").textContent = repo.language || translate("Не указан");
+    $("overviewBranch").textContent = settings.default_branch || translate("Нет ветки");
     $("overviewCommit").textContent = repo.commit
       ? [repo.commit.sha?.slice(0, 12), repo.commit.title, repo.commit.date].filter(Boolean).join(" · ")
-      : "Нет данных о коммите";
+      : translate("Нет данных о коммите");
     $("overviewRelease").textContent = repo.release
-      ? [repo.release.tag, repo.release.title, repo.release.draft ? "Черновик" : repo.release.prerelease ? "Pre-release" : ""].filter(Boolean).join(" · ")
-      : "Нет данных о релизе";
-    $("overviewWarnings").textContent = Array.isArray(repo.warnings) ? repo.warnings.join("\n") : "";
+      ? [repo.release.tag, repo.release.title, repo.release.draft ? translate("Черновик") : repo.release.prerelease ? "Pre-release" : ""].filter(Boolean).join(" · ")
+      : translate("Нет данных о релизе");
+    uiText($("overviewWarnings"), Array.isArray(repo.warnings) ? repo.warnings.join("\n") : "");
     $("overviewPermission").textContent = repo.can_edit
-      ? "Изменения сохраняются на GitHub после подтверждения."
-      : "Настройки доступны только для просмотра.";
+      ? translate("Изменения сохраняются на GitHub после подтверждения.")
+      : translate("Настройки доступны только для просмотра.");
     $("overviewEditDescription").value = settings.description;
     $("overviewHomepage").value = settings.homepage;
     $("overviewTopics").value = settings.topics.join(", ");
     $("overviewDefaultBranch").value = settings.default_branch;
     $("overviewContent").hidden = false;
+    renderDashboard();
   }
 
   async function loadRepoOverview() {
@@ -1066,6 +1286,7 @@
     const target = overviewTarget, request = ++overviewRequest;
     overviewLoading = true;
     overviewData = null;
+    dashOverview = null;
     $("overviewContent").hidden = true;
     message("overviewResult", "Загружаем обзор…");
     syncControls();
@@ -1114,8 +1335,8 @@
     };
     const changedBranch = desired.default_branch !== prior.settings.default_branch;
     if (!confirm(changedBranch
-      ? `Сохранить настройки ${target} и сменить основную ветку с «${prior.settings.default_branch}» на «${desired.default_branch}»?`
-      : `Сохранить настройки репозитория ${target}?`)) return;
+      ? trFormat("Сохранить настройки {0} и сменить основную ветку с «{1}» на «{2}»?", target, prior.settings.default_branch, desired.default_branch)
+      : trFormat("Сохранить настройки репозитория {0}?", target))) return;
     overviewWriting = true;
     invalidatePreflight();
     syncControls();
@@ -1124,13 +1345,13 @@
       const result = await post(`/repos/settings?full_name=${encodeURIComponent(target)}`, {
         repository_id: prior.id, expected: prior.settings, desired, confirm_default_branch: changedBranch,
       });
-      if (result.ok !== true || !result.settings) throw new Error("Сохранение не подтверждено.");
+      if (result.ok !== true || !result.settings) throw new Error(translate("Сохранение не подтверждено."));
       renderRepoOverview({...prior, settings: result.settings, commit: changedBranch ? null : prior.commit});
       message("overviewResult", "Настройки сохранены. Обновите обзор для актуальной статистики.", "ok");
     } catch (error) {
       // The write may have partially succeeded; require a fresh baseline.
       overviewData = null;
-      message("overviewResult", error.message + " Обновите обзор перед повтором.", "error");
+      message("overviewResult", translate(error.message) + translate(" Обновите обзор перед повтором."), "error");
     } finally {
       overviewWriting = false;
       invalidatePreflight();
@@ -1139,6 +1360,9 @@
   });
 
   function closeDialog(dialog) {
+    if (dialog.id === "tokenModal" && tokenSaving) return;
+    if (dialog.id === "profileModal" && (profileSaving || !confirmProfileDiscard())) return;
+    if (dialog.id === "mergeModal" && (mergeState?.applying || mergeState?.picking)) return;
     if (dialog.id === "templatesModal" && templateState?.saving) return;
     if (dialog.id === "updatesModal" && updateState?.downloading) return;
     if (dialog.id === "repoOverviewModal" && overviewWriting) return;
@@ -1150,6 +1374,9 @@
     dialog.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => closeDialog(dialog)));
     dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDialog(dialog); });
     dialog.addEventListener("cancel", event => {
+      if (dialog.id === "tokenModal" && tokenSaving) event.preventDefault();
+      if (dialog.id === "profileModal" && (profileSaving || !confirmProfileDiscard())) event.preventDefault();
+      if (dialog.id === "mergeModal" && (mergeState?.applying || mergeState?.picking)) event.preventDefault();
       if (dialog.id === "templatesModal" && templateState?.saving) event.preventDefault();
       if (dialog.id === "updatesModal" && updateState?.downloading) event.preventDefault();
       if (dialog.id === "repoOverviewModal" && overviewWriting) event.preventDefault();
@@ -1197,11 +1424,11 @@
         RETURN_DOM_FRAGMENT: true,
       }));
     } catch {
-      content.textContent = "Не удалось безопасно отобразить предпросмотр.";
+      content.textContent = translate("Не удалось безопасно отобразить предпросмотр.");
     }
     const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
     const head = $("readmePreviewHead").innerHTML; // статический шаблон, не содержимое README
-    frame.srcdoc = `<!doctype html><html lang="ru" data-theme="${theme}"><head>${head}</head><body>${content.outerHTML}</body></html>`;
+    frame.srcdoc = `<!doctype html><html lang="${uiLanguage}" data-theme="${theme}"><head>${head}</head><body>${content.outerHTML}</body></html>`;
   }
 
   function switchReadmeTab(tab) {
@@ -1231,7 +1458,7 @@
       invalidatePreflight();
     }
   });
-  $("projectName").addEventListener("input", () => { selectedRepo = null; resetBranches(); });
+  $("projectName").addEventListener("input", () => { selectedRepo = null; dashOverview = null; resetBranches(); });
   for (const id of ["description", "techStack"]) {
     $(id).addEventListener("input", () => { delete importedMetadata[id]; });
   }
@@ -1262,7 +1489,8 @@
   activate("validateTokenBtn", () => submitToken(false));
   activate("saveTokenBtn", () => submitToken(true));
   activate("openLibraryBtn", () => {
-    $("libraryDrawer").showModal();
+    showPage("libraryDrawer");
+    $("librarySearch").value = "";
     loadRepos(true);
   });
   activate("loadSavedReposBtn", () => loadRepos(true));
@@ -1282,6 +1510,7 @@
   });
 
   async function restoreLastFolder() {
+    folderLoading = true;
     working(true);
     try {
       const { folder: saved } = await api("/last-folder");
@@ -1298,6 +1527,7 @@
     } catch {
       // Игнорируем — папка будет выбрана вручную
     } finally {
+      folderLoading = false;
       working(false);
     }
   }
@@ -1306,6 +1536,9 @@
   let currentReleaseTag = "";
   let releaseReadRequest = 0;
   let releaseTagsRequest = 0;
+  let releaseResolveRequest = 0;
+  let releaseResolving = false;
+  const validReleaseRepo = name => typeof name === "string" && /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(name) && ![".", ".."].includes(name.split("/")[1]);
 
   function resetReleaseSelection() {
     releaseReadRequest++;
@@ -1332,9 +1565,11 @@
     syncControls();
   }
 
-  async function openReleaseModal(repoName) {
-    if (releaseWriting || releaseCreating || $("releaseModal").open) return;
+  async function openReleaseModal(repoName = "") {
+    if (releaseWriting || releaseCreating || tokenSaving || $("releaseModal").open) return;
     // Заполняем поле полного имени репозитория
+    releaseResolveRequest++;
+    releaseResolving = false;
     $("releaseRepoName").value = repoName;
     currentReleaseRepo = repoName;
     resetReleaseSelection();
@@ -1349,7 +1584,44 @@
     $("releaseTabChangelog").classList.remove("active");
     $("releaseTabAssets").classList.remove("active");
     $("releaseModal").showModal();
-    await loadReleaseTags();
+    if (validReleaseRepo(repoName)) {
+      await loadReleaseTags();
+      return;
+    }
+    const name = $("projectName").value.trim();
+    if (!name) {
+      await loadReleaseTags();
+      return;
+    }
+    const request = ++releaseResolveRequest;
+    const credential = accountRequest;
+    const context = () => ({project_name: $("projectName").value.trim(), selected_repo: selectedRepo || "", folder});
+    const snapshot = context();
+    const contextMatches = () => credential === accountRequest && JSON.stringify(snapshot) === JSON.stringify(context());
+    releaseResolving = true;
+    syncControls();
+    message("releaseTagsResult", "Определяем репозиторий…");
+    const stillCurrent = () => request === releaseResolveRequest && $("releaseModal").open &&
+      contextMatches() && !$("releaseRepoName").value;
+    try {
+      const result = await post("/repos/resolve-release-target", snapshot);
+      if (!stillCurrent()) return;
+      if (!validReleaseRepo(result.full_name) ||
+          result.full_name.split("/")[1].toLowerCase() !== snapshot.project_name.toLowerCase())
+        throw new Error(translate("Репозиторий не подтверждён."));
+      currentReleaseRepo = result.full_name;
+      $("releaseRepoName").value = currentReleaseRepo;
+      await loadReleaseTags();
+    } catch (error) {
+      if (stillCurrent()) message("releaseTagsResult", error.message, "error");
+    } finally {
+      if (request === releaseResolveRequest) {
+        releaseResolving = false;
+        if ($("releaseModal").open && !contextMatches() && !$("releaseRepoName").value)
+          message("releaseTagsResult", "Данные проекта изменились. Откройте релизы заново или укажите owner/repo вручную.");
+        syncControls();
+      }
+    }
   }
 
   async function loadReleaseTags() {
@@ -1357,21 +1629,21 @@
     const repo = currentReleaseRepo;
     const request = ++releaseTagsRequest;
     list.replaceChildren();
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    if (!validReleaseRepo(repo)) {
       message("releaseTagsResult", "Укажите полное имя репозитория (owner/repo).");
       return;
     }
     message("releaseTagsResult", "Загружаем теги…");
     try {
       const { tags, error } = await api(`/repos/tags?full_name=${encodeURIComponent(repo)}`);
-      if (request !== releaseTagsRequest || repo !== currentReleaseRepo) return;
+      if (request !== releaseTagsRequest || repo !== currentReleaseRepo || !$("releaseModal").open) return;
       if (error) {
         message("releaseTagsResult", error, "error");
         return;
       }
       message("releaseTagsResult", "");
       if (!tags.length) {
-        list.textContent = "Тегов пока нет. Нажмите «Добавить релиз».";
+        list.textContent = translate("Тегов пока нет. Нажмите «Добавить релиз».");
         return;
       }
       for (const t of tags) {
@@ -1386,8 +1658,8 @@
         const actions = document.createElement("div");
         actions.className = "tag-actions";
         actions.append(releaseTagAction("ChangeLog", () => openReleaseChangelog(t.name)));
-        actions.append(releaseTagAction("Файлы", () => openReleaseAssets(t.name)));
-        actions.append(releaseTagAction("Создать релиз на теге", () => openCreateReleaseModal(repo, t.name)));
+        actions.append(releaseTagAction(translate("Файлы"), () => openReleaseAssets(t.name)));
+        actions.append(releaseTagAction(translate("Создать релиз на теге"), () => openCreateReleaseModal(repo, t.name)));
         item.append(nameEl, shaEl, actions);
         list.append(item);
       }
@@ -1449,7 +1721,7 @@
     syncControls();
     list.replaceChildren();
     if (!tag) {
-      list.textContent = "Сначала выберите тег из списка выше.";
+      list.textContent = translate("Сначала выберите тег из списка выше.");
       return false;
     }
     try {
@@ -1463,7 +1735,7 @@
       loadedAssetNames = new Set(assets.map(asset => asset.name));
       $("releaseAssetsView").dataset.ready = "true";
       if (!assets.length) {
-        list.textContent = "Файлов пока нет. Загрузите первый.";
+        list.textContent = translate("Файлов пока нет. Загрузите первый.");
         return true;
       }
       for (const a of assets) {
@@ -1482,13 +1754,13 @@
         if (url) {
           const link = document.createElement("a");
           link.href = url;
-          link.textContent = "Скачать";
+          link.textContent = translate("Скачать");
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           item.append(link);
         }
         if (Number.isSafeInteger(a.id) && a.id > 0) {
-          const remove = releaseTagAction("Удалить", () => deleteReleaseAsset(repo, tag, a));
+          const remove = releaseTagAction(translate("Удалить"), () => deleteReleaseAsset(repo, tag, a));
           remove.classList.add("asset-delete");
           remove.dataset.assetAction = "true";
           item.append(remove);
@@ -1499,7 +1771,7 @@
     } catch (error) {
       if (request === releaseReadRequest) {
         delete $("releaseAssetsView").dataset.ready;
-        message("releaseAssetsResult", error.message + " Нажмите «Обновить», очередь сохранена.", "error");
+        message("releaseAssetsResult", translate(error.message) + translate(" Нажмите «Обновить», очередь сохранена."), "error");
       }
       return false;
     } finally {
@@ -1516,14 +1788,14 @@
     const original = btn.textContent;
     releaseWriting = true;
     syncControls();
-    btn.textContent = "Сохраняем…";
+    btn.textContent = translate("Сохраняем…");
     try {
       const result = await api(`/repos/releases/${encodeURIComponent(tag)}/body?full_name=${encodeURIComponent(repo)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ body: editor.value }),
       });
-      if (result.ok !== true) throw new Error("Сохранение ChangeLog не подтверждено. Проверьте релиз.");
+      if (result.ok !== true) throw new Error(translate("Сохранение ChangeLog не подтверждено. Проверьте релиз."));
       message("releaseChangelogResult", "ChangeLog сохранён.", "ok");
     } catch (error) {
       message("releaseChangelogResult", error.message, "error");
@@ -1541,8 +1813,8 @@
       const row = document.createElement("div");
       row.className = "asset-queue-row";
       const label = document.createElement("span");
-      label.textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} КиБ`;
-      const remove = releaseTagAction("Убрать", () => {
+      label.textContent = trFormat("{0} · {1} КиБ", file.name, (file.size / 1024).toFixed(1));
+      const remove = releaseTagAction(translate("Убрать"), () => {
         if (releaseWriting) return;
         assetQueue = assetQueue.filter(item => item !== file);
         assetQueueRevision++;
@@ -1592,14 +1864,14 @@
     syncControls();
     try {
       for (const file of files) {
-        btn.textContent = `Загрузка ${completed + 1}/${files.length}…`;
+        btn.textContent = trFormat("Загрузка {0}/{1}…", completed + 1, files.length);
         const form = new FormData();
         form.append("file", file);
         if (customName) form.append("asset_name", customName);
         const result = await api(`/repos/releases/${encodeURIComponent(tag)}/assets?full_name=${encodeURIComponent(repo)}`, {
           method: "POST", body: form,
         });
-        if (result.ok !== true) throw new Error("Загрузка не подтверждена.");
+        if (result.ok !== true) throw new Error(translate("Загрузка не подтверждена."));
         completed++;
         if (revision === assetQueueRevision) {
           assetQueue = assetQueue.filter(item => item !== file);
@@ -1609,30 +1881,30 @@
       }
       $("releaseAssetName").value = "";
       const refreshed = await loadReleaseAssets(tag);
-      message("releaseAssetsResult", `Загружено файлов: ${completed} из ${files.length}.` +
-        (refreshed ? "" : " Список не обновлён. Нажмите «Обновить»."), refreshed ? "ok" : "error");
+      message("releaseAssetsResult", trFormat("Загружено файлов: {0} из {1}.", completed, files.length) +
+        (refreshed ? "" : translate(" Список не обновлён. Нажмите «Обновить».")), refreshed ? "ok" : "error");
     } catch (error) {
       // Stop on uncertainty. Do not retry or overwrite an asset automatically.
       const refreshed = await loadReleaseAssets(tag);
-      message("releaseAssetsResult", `Подтверждено: ${completed} из ${files.length}. ${error.message} Проверьте список файлов перед повтором.` +
-        (refreshed ? "" : " Нажмите «Обновить», очередь сохранена."), "error");
+      message("releaseAssetsResult", trFormat("Подтверждено: {0} из {1}. {2} Проверьте список файлов перед повтором.", completed, files.length, error.message) +
+        (refreshed ? "" : translate(" Нажмите «Обновить», очередь сохранена.")), "error");
     } finally {
       releaseWriting = false;
       syncControls();
-      btn.textContent = "Загрузить файлы";
+      btn.textContent = translate("Загрузить файлы");
     }
   }
 
   async function deleteReleaseAsset(repo, tag, asset) {
     if (releaseWriting || releaseCreating || libraryWriting || startPending || isActive(currentJob) ||
         repo !== currentReleaseRepo || tag !== currentReleaseTag || !$("releaseAssetsView").dataset.ready) return;
-    if (!confirm(`Удалить файл «${asset.name}» из релиза ${tag} репозитория ${repo}? Действие необратимо.`)) return;
+    if (!confirm(trFormat("Удалить файл «{0}» из релиза {1} репозитория {2}? Действие необратимо.", asset.name, tag, repo))) return;
     releaseWriting = true;
     syncControls();
     try {
       const query = new URLSearchParams({full_name: repo, name: asset.name});
       const result = await api(`/repos/releases/${encodeURIComponent(tag)}/assets/${asset.id}?${query}`, {method: "DELETE"});
-      if (result.ok !== true) throw new Error("Удаление не подтверждено.");
+      if (result.ok !== true) throw new Error(translate("Удаление не подтверждено."));
       const refreshed = await loadReleaseAssets(tag);
       message("releaseAssetsResult", refreshed ? "Файл удалён." : "Файл удалён. Список не обновлён, нажмите «Обновить».", refreshed ? "ok" : "error");
     } catch (error) {
@@ -1673,7 +1945,7 @@
       if (data.review || !data.update_if_exists || !isOid(expected_remote_oid)) return;
       await publishChecked({ ...data, force_push: true, expected_remote_oid }, revision);
     } else if (action === "merge") {
-      message("publishMessage", "Объедините изменения с целевой веткой вручную, затем повторите публикацию.", "info");
+      openMerge("remote");
     }
   }
 
@@ -1711,24 +1983,24 @@
     const reuse = $("reuseReleaseTag").checked;
     releaseCreating = true;
     syncControls();
-    btn.textContent = "Создаём…";
+    btn.textContent = translate("Создаём…");
     try {
       const result = await post(`/repos/releases/${encodeURIComponent(tag)}?full_name=${encodeURIComponent(repo)}`, { tag_name: tag, body, use_existing_tag: reuse });
-      if (result.ok !== true) throw new Error("Создание релиза не подтверждено.");
+      if (result.ok !== true) throw new Error(translate("Создание релиза не подтверждено."));
       $("createReleaseModal").close();
       if ($("releaseModal").open && currentReleaseRepo === repo) {
         switchReleaseTab("tags");
         await loadReleaseTags();
-        message("releaseTagsResult", `Релиз ${tag} создан.`, "ok");
+        message("releaseTagsResult", trFormat("Релиз {0} создан.", tag), "ok");
       } else {
-        message("publishMessage", `Релиз ${tag} создан в ${repo}.`, "ok");
+        message("publishMessage", trFormat("Релиз {0} создан в {1}.", tag, repo), "ok");
       }
     } catch (error) {
       message("createReleaseResult", error.message, "error");
     } finally {
       releaseCreating = false;
       syncControls();
-      btn.textContent = "Создать релиз";
+      btn.textContent = translate("Создать релиз");
     }
   }
 
@@ -1757,7 +2029,7 @@
             editor.dataset.tag !== tag || editor.dataset.repo !== repo || !$(dialogId).open ||
             (dialogId === "createReleaseModal" && target !== releaseTarget)) return;
         if (cancelled) return;
-        if (typeof content !== "string") throw new Error("Некорректный Markdown.");
+        if (typeof content !== "string") throw new Error(translate("Некорректный Markdown."));
         editor.value = content;
         if (!frame.hidden) renderPreview(content, previewId, false);
         message(resultId, "Markdown загружен. Проверьте текст перед отправкой.", "ok");
@@ -1787,7 +2059,7 @@
   }
 
   function openUpdate() {
-    if ($("updatesBtn").disabled || $("updatesModal").open) return;
+    if ($("settingsUpdateBtn").disabled || $("updatesModal").open) return;
     updateState = {loading: false, downloading: false, receipt: null};
     updateRequest++;
     $("updatesDetails").hidden = true;
@@ -1810,11 +2082,11 @@
     try {
       const result = await post("/updates/check", {});
       if (updateState !== state || request !== updateRequest || !$("updatesModal").open) return;
-      if (typeof result.current !== "string" || typeof result.available !== "boolean") throw new Error("Некорректный ответ проверки.");
-      $("updatesCurrent").textContent = "Установленная версия: " + result.current;
+      if (typeof result.current !== "string" || typeof result.available !== "boolean") throw new Error(translate("Некорректный ответ проверки."));
+      $("updatesCurrent").textContent = translate("Установленная версия: ") + result.current;
       if (!result.available) { message("updatesResult", "Более новая версия не найдена.", "ok"); return; }
-      if (typeof result.version !== "string" || typeof result.notes !== "string") throw new Error("Некорректные данные выпуска.");
-      $("updatesVersion").textContent = result.version + (result.notes_truncated ? " (заметки сокращены)" : "");
+      if (typeof result.version !== "string" || typeof result.notes !== "string") throw new Error(translate("Некорректные данные выпуска."));
+      $("updatesVersion").textContent = result.version + (result.notes_truncated ? translate(" (заметки сокращены)") : "");
       renderPreview(result.notes, "updatesNotes", false);
       $("updatesDetails").hidden = false;
       const selection = result.selection;
@@ -1822,9 +2094,9 @@
           /^[a-f0-9]{64}$/.test(selection.sha256) && Number.isSafeInteger(selection.size) && selection.size > 0 &&
           Number.isSafeInteger(selection.id) && /^[a-f0-9]{64}$/.test(result.proof) && Number.isSafeInteger(result.expires)) {
         state.receipt = {selection, proof: result.proof, expires: result.expires};
-        $("updatesAsset").textContent = selection.name + " · " + selection.size.toLocaleString("ru-RU") + " Б · SHA-256: " + selection.sha256;
+        $("updatesAsset").textContent = selection.name + " · " + selection.size.toLocaleString("ru-RU") + translate(" Б · SHA-256: ") + selection.sha256;
       } else {
-        $("updatesAsset").textContent = typeof result.warning === "string" && result.warning ? result.warning : "Проверенный совместимый установщик недоступен.";
+        $("updatesAsset").textContent = typeof result.warning === "string" && result.warning ? result.warning : translate("Проверенный совместимый установщик недоступен.");
       }
       message("updatesResult", "Доступен новый выпуск.", "ok");
     } catch (error) {
@@ -1837,7 +2109,7 @@
   async function downloadUpdates() {
     if ($("updatesDownloadBtn").disabled) return;
     const state = updateState, receipt = state.receipt;
-    if (!confirm("Скачать " + receipt.selection.name + "? Выберите папку сохранения. Установщик не будет запущен.")) return;
+    if (!confirm(translate("Скачать ") + receipt.selection.name + translate("? Выберите папку сохранения. Установщик не будет запущен."))) return;
     state.downloading = true;
     syncUpdate();
     $("updatesSaved").textContent = "";
@@ -1845,8 +2117,8 @@
     try {
       const result = await post("/updates/download", {...receipt, confirm: true});
       if (result.cancelled === true) { message("updatesResult", "Загрузка отменена."); return; }
-      if (result.ok !== true || result.sha256 !== receipt.selection.sha256 || typeof result.path !== "string") throw new Error("Сохранение не подтверждено.");
-      $("updatesSaved").textContent = "Сохранён файл: " + result.path;
+      if (result.ok !== true || result.sha256 !== receipt.selection.sha256 || typeof result.path !== "string") throw new Error(translate("Сохранение не подтверждено."));
+      $("updatesSaved").textContent = translate("Сохранён файл: ") + result.path;
       message("updatesResult", "SHA-256 совпадает. Запустите установщик самостоятельно, если доверяете источнику.", "ok");
       state.receipt = null;
     } catch (error) {
@@ -1858,7 +2130,6 @@
     }
   }
 
-  $("updatesBtn").addEventListener("click", openUpdate);
   $("updatesCheckBtn").addEventListener("click", checkUpdates);
   $("updatesDownloadBtn").addEventListener("click", downloadUpdates);
   $("updatesModal").addEventListener("close", () => {
@@ -1867,18 +2138,13 @@
     updateState = null;
     syncUpdate();
   });
-  $("aboutAuthorBtn").addEventListener("click", () => {
-    if ($("aboutAuthorBtn").disabled || $("aboutAuthorModal").open) return;
-    message("authorResult", "");
-    $("aboutAuthorModal").showModal();
-  });
   $("authorOpenBtn").addEventListener("click", async () => {
     if ($("authorOpenBtn").disabled) return;
     authorOpening = true;
     syncControls();
     try {
       const result = await post("/author/open", {});
-      if (result.ok !== true) throw new Error("Открытие браузера не подтверждено.");
+      if (result.ok !== true) throw new Error(translate("Открытие браузера не подтверждено."));
       message("authorResult", "Профиль передан системному браузеру.", "ok");
     } catch (error) {
       message("authorResult", error.message, "error");
@@ -1914,7 +2180,7 @@
     if ($("templatesBtn").disabled || $("templatesModal").open) return;
     templateState = {source: folder, loading: false, saving: false, receipt: null};
     templateRequest++;
-    $("templatesSource").textContent = folder ? "Папка назначения: " + folder : "Сначала выберите папку проекта.";
+    $("templatesSource").textContent = folder ? translate("Папка назначения: ") + folder : translate("Сначала выберите папку проекта.");
     $("templatesName").value = $("projectName").value;
     $("templatesVersion").value = "v0.1.0";
     $("templatesStack").value = "universal";
@@ -1947,24 +2213,24 @@
     try {
       const result = await post("/templates/preview", {data});
       if (templateState !== state || request !== templateRequest || !$("templatesModal").open) return;
-      if (folder !== state.source) throw new Error("Папка изменилась. Откройте шаблоны заново.");
+      if (folder !== state.source) throw new Error(translate("Папка изменилась. Откройте шаблоны заново."));
       if (!result.files || !Array.isArray(result.existing) ||
           !/^[a-f0-9]{64}$/.test(result.proof) || !Number.isSafeInteger(result.expires) ||
           Object.keys(result.files).length !== data.files.length ||
           data.files.some(name => typeof result.files[name] !== "string") ||
-          result.existing.some(name => !data.files.includes(name))) throw new Error("Некорректный результат.");
+          result.existing.some(name => !data.files.includes(name))) throw new Error(translate("Некорректный результат."));
       state.receipt = {data, proof: result.proof, expires: result.expires, files: result.files, existing: result.existing};
       const select = $("templatesPreviewFile");
       select.replaceChildren();
       for (const name of data.files) {
         const option = document.createElement("option");
         option.value = name;
-        option.textContent = name + (result.existing.includes(name) ? " (существует)" : "");
+        option.textContent = name + (result.existing.includes(name) ? translate(" (существует)") : "");
         select.append(option);
       }
       $("templatesPreviewText").value = result.files[select.value];
       $("templatesExisting").textContent = result.existing.length ?
-        "Уже существуют: " + result.existing.join(", ") + ". Снимите их выбор и повторите предпросмотр." : "Все выбранные файлы отсутствуют.";
+        translate("Уже существуют: ") + result.existing.join(", ") + translate(". Снимите их выбор и повторите предпросмотр.") : translate("Все выбранные файлы отсутствуют.");
       $("templatesPreviewArea").hidden = false;
       message("templatesResult", "Проверьте содержимое каждого файла.", "ok");
     } catch (error) {
@@ -1978,14 +2244,14 @@
     if ($("templatesSaveBtn").disabled) return;
     const state = templateState, receipt = state.receipt;
     if (JSON.stringify(templateData()) !== JSON.stringify(receipt.data)) { invalidateTemplates(); return; }
-    if (!confirm("Создать в " + state.source + " файлы: " + receipt.data.files.join(", ") + "? Существующие файлы не будут заменены.")) return;
+    if (!confirm(translate("Создать в ") + state.source + translate(" файлы: ") + receipt.data.files.join(", ") + translate("? Существующие файлы не будут заменены."))) return;
     state.saving = true;
     syncTemplates();
     message("templatesResult", "Создаём файлы…");
     try {
       const result = await post("/templates/save", {data: receipt.data, proof: receipt.proof, expires: receipt.expires, confirm: true});
-      if (result.ok !== true || !Array.isArray(result.created)) throw new Error("Запись не подтверждена.");
-      message("templatesResult", "Созданы: " + result.created.join(", ") + ". README в редакторе не заменялся.", "ok");
+      if (result.ok !== true || !Array.isArray(result.created)) throw new Error(translate("Запись не подтверждена."));
+      message("templatesResult", translate("Созданы: ") + result.created.join(", ") + translate(". README в редакторе не заменялся."), "ok");
       invalidatePreflight();
     } catch (error) {
       const known = Array.isArray(error.response?.created) &&
@@ -1993,11 +2259,11 @@
         error.response.created.every(name => receipt.data.files.includes(name));
       const conflicts = Array.isArray(error.response?.existing) &&
         error.response.existing.every(name => receipt.data.files.includes(name)) ? error.response.existing : [];
-      let detail = known ? (error.response.created.length ? " Созданы: " + error.response.created.join(", ") + "." : " Новые файлы не созданы.") :
-        " Проверьте папку: итог записи не подтверждён.";
-      if (conflicts.length) detail += " Уже существуют: " + conflicts.join(", ") + ".";
+      let detail = known ? (error.response.created.length ? translate(" Созданы: ") + error.response.created.join(", ") + "." : translate(" Новые файлы не созданы.")) :
+        translate(" Проверьте папку: итог записи не подтверждён.");
+      if (conflicts.length) detail += translate(" Уже существуют: ") + conflicts.join(", ") + ".";
       if (!known || error.response.created.length) invalidatePreflight();
-      message("templatesResult", error.message + detail + " Повторите предпросмотр.", "error");
+      message("templatesResult", error.message + detail + translate(" Повторите предпросмотр."), "error");
     } finally {
       state.saving = false;
       state.receipt = null;
@@ -2006,6 +2272,22 @@
     }
   }
 
+  for (const tile of document.querySelectorAll("[data-stack]")) {
+    tile.addEventListener("click", () => {
+      openTemplates();
+      if ($("templatesModal").open) {
+        $("templatesStack").value = tile.dataset.stack;
+        invalidateTemplates();
+      }
+    });
+  }
+  for (const shortcut of document.querySelectorAll("[data-shortcut]")) {
+    const target = $(shortcut.dataset.shortcut);
+    shortcut.addEventListener("click", () => target.click());
+    const sync = () => { shortcut.disabled = target.disabled; };
+    new MutationObserver(sync).observe(target, {attributes:true, attributeFilter:["disabled"]});
+    sync();
+  }
   $("templatesBtn").addEventListener("click", openTemplates);
   $("templatesPreviewBtn").addEventListener("click", previewTemplates);
   $("templatesSaveBtn").addEventListener("click", saveTemplates);
@@ -2063,8 +2345,8 @@
     const state = generator = {mode, source: folder, destination, generation: markdownGeneration,
       before: destination ? $(destination.editor).value : "", loading: true, ready: false};
     const request = ++generatorRequest;
-    $("changelogSource").textContent = state.source ? "Локальный источник: " + state.source : "Сначала выберите папку проекта в главном окне.";
-    $("changelogDestination").textContent = destination ? "Назначение: " + destination.repo + " · " + destination.tag : "Локальный черновик: текст можно скопировать вручную.";
+    $("changelogSource").textContent = state.source ? translate("Локальный источник: ") + state.source : translate("Сначала выберите папку проекта в главном окне.");
+    $("changelogDestination").textContent = destination ? translate("Назначение: ") + destination.repo + " · " + destination.tag : translate("Локальный черновик: текст можно скопировать вручную.");
     $("changelogVersion").value = destination?.tag || "";
     $("changelogBase").value = "";
     $("changelogInitial").checked = false;
@@ -2083,7 +2365,7 @@
       if (!state.source) return;
       const result = await post("/changelog/refs", {folder: state.source});
       if (!generatorCurrent(state, request)) return;
-      if (!Array.isArray(result.refs) || typeof result.has_head !== "boolean") throw new Error("Некорректный список ревизий.");
+      if (!Array.isArray(result.refs) || typeof result.has_head !== "boolean") throw new Error(translate("Некорректный список ревизий."));
       const refs = ["HEAD", ...result.refs.map(ref => ref.ref)];
       for (const ref of refs) {
         if (typeof ref !== "string") continue;
@@ -2105,7 +2387,7 @@
   async function generateDraft() {
     if ($("changelogGenerate").disabled || !generator) return;
     const state = generator;
-    if ($("changelogDraft").value && !confirm("Заменить текущий черновик результатом генерации?")) return;
+    if ($("changelogDraft").value && !confirm(translate("Заменить текущий черновик результатом генерации?"))) return;
     const data = {folder: state.source, base: $("changelogInitial").checked ? "" : $("changelogBase").value.trim(),
       target: $("changelogTarget").value.trim(), version: $("changelogVersion").value.trim()};
     const request = ++generatorRequest;
@@ -2119,12 +2401,16 @@
       if (typeof result.body !== "string" || result.version !== data.version ||
           !Number.isInteger(result.count) || result.count < 0 ||
           !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.target) ||
-          (result.base !== null && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.base))) throw new Error("Некорректный результат генерации.");
+          (result.base !== null && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result.base))) throw new Error(translate("Некорректный результат генерации."));
       $("changelogDraft").value = result.body;
-      $("changelogRange").textContent = (result.base ? result.base.slice(0, 12) : "Начало истории") + " → " +
-        result.target.slice(0, 12) + " · Коммитов: " + result.count;
+      $("changelogRange").textContent = (result.base ? result.base.slice(0, 12) : translate("Начало истории")) + " → " +
+        result.target.slice(0, 12) + translate(" · Коммитов: ") + result.count;
       if (!$("changelogPreview").hidden) renderPreview(result.body, "changelogPreview", false);
       state.ready = true;
+      dashNotes = {source: state.source, version: data.version, body: result.body,
+        count: result.count, base: result.base, target: result.target};
+      recordDashboardEvent(translate("Сформирован черновик ChangeLog ") + data.version);
+      renderDashboard();
       message("changelogResult", "Черновик готов. Проверьте и отредактируйте текст.", "ok");
     } catch (error) {
       if (generatorCurrent(state, request)) message("changelogResult", error.message, "error");
@@ -2145,8 +2431,8 @@
       message("changelogResult", "Источник или редактор изменились. Откройте генератор заново.", "error");
       return;
     }
-    if (!confirm("Перенести черновик из выбранной локальной истории в " + dest.repo + " · " + dest.tag +
-        (state.before ? "? Текущее описание будет заменено." : "?"))) return;
+    if (!confirm(translate("Перенести черновик из выбранной локальной истории в ") + dest.repo + " · " + dest.tag +
+        (state.before ? translate("? Текущее описание будет заменено.") : "?"))) return;
     $(dest.editor).value = $("changelogDraft").value;
     $(dest.editor).dispatchEvent(new Event("input", {bubbles: true}));
     message(state.mode === "create" ? "createReleaseResult" : "releaseChangelogResult", "Черновик перенесён. Проверьте его перед сохранением релиза.", "ok");
@@ -2165,6 +2451,10 @@
     });
   }
   $("changelogDraft").addEventListener("input", () => {
+    if (generator?.ready && dashNotes?.source === generator.source) {
+      dashNotes.body = $("changelogDraft").value;
+      renderDashboard();
+    }
     if (!$("changelogPreview").hidden) renderPreview($("changelogDraft").value, "changelogPreview", false);
     syncGenerator();
   });
@@ -2182,33 +2472,761 @@
     syncGenerator();
   });
 
-  function initTheme() {
-    // Private GTK/WebKit windows can omit storage entirely.
-    // Theme persistence must never prevent desktop session initialization.
-    let saved = null;
-    try { saved = window.localStorage?.getItem("portfolioforge-theme"); } catch { }
-    const dark = saved === "dark" || (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    if (dark) {
-      document.documentElement.dataset.theme = "dark";
-      themeBtn.querySelector("use").setAttribute("href", "#i-sun");
-    } else {
-      document.documentElement.dataset.theme = "light";
-      themeBtn.querySelector("use").setAttribute("href", "#i-moon");
+  function validMergeConflicts(items) {
+    return Array.isArray(items) && items.length <= 12000 && items.every(item => item &&
+      typeof item.path === "string" && typeof item.kind === "string" &&
+      ["blocked","local","remote"].includes(item.resolution));
+  }
+
+  function conflictLabel(item) {
+    const kinds = {"text":translate("Пересекающиеся строки"),"add/add":translate("Оба добавили файл"),"modify/delete":translate("Изменение / удаление"),
+      "binary-or-large":translate("Бинарный или большой файл"),"rename-ambiguous":translate("Неоднозначное переименование")};
+    return item.path + " · " + (kinds[item.kind] || translate("Конфликт")) + " · " +
+      ({local:translate("Приоритет A"),remote:translate("Приоритет B"),blocked:translate("Заблокирован")})[item.resolution];
+  }
+
+  function renderMergeList(id, items, formatter, empty) {
+    const list = $(id);
+    list.replaceChildren();
+    for (const item of items.slice(0, 4000)) {
+      const li = document.createElement("li"); li.textContent = formatter(item); list.append(li);
+    }
+    if (!items.length) { const li = document.createElement("li"); li.textContent = empty; list.append(li); }
+    if (items.length > 4000) { const li = document.createElement("li"); li.textContent = translate("Показаны первые 4000 записей."); list.append(li); }
+  }
+
+  function mergeData() {
+    const tickets = mergeState?.tickets || {};
+    return {left:tickets.left?.path || "",right:tickets.right?.path || "",
+      left_revision:$("mergeLeftRevision").value.trim(),right_revision:$("mergeRightRevision").value.trim(),
+      policy:$("mergePolicy").value,allow_unrelated:$("mergeUnrelated").checked,
+      destination:tickets.destination?.path || "",name:$("mergeName").value.trim()};
+  }
+
+  function syncMerge() {
+    const state = mergeState;
+    const active = state && $("mergeModal").open;
+    const locked = !active || state.loading || state.applying || state.picking;
+    const remote = $("mergeMode").value === "remote";
+    $("mergeLocal").hidden = remote;
+    $("mergeRemote").hidden = !remote;
+    for (const id of ["mergeMode","mergePolicy","mergeUnrelated","mergeLeftBtn","mergeRightBtn","mergeDestinationBtn",
+                       "mergeLeftRevision","mergeRightRevision","mergeName"]) $(id).disabled = locked;
+    const data = mergeData();
+    $("mergePreviewBtn").disabled = locked || (remote ?
+      !folder || !$("projectName").value.trim() || !$("repoBranch").value.trim() || isActive(currentJob) || startPending :
+      !data.left || !data.right || !data.destination || !data.name || !data.left_revision || !data.right_revision);
+    $("mergeApplyBtn").disabled = locked || remote || !state.receipt || !$("mergeConfirmHistory").checked ||
+      isActive(currentJob) || startPending;
+    $("mergeRemoteTarget").textContent = (folder || translate("Папка не выбрана")) + " → " +
+      ($("projectName").value.trim() || translate("репозиторий не выбран")) + " / " + ($("repoBranch").value.trim() || translate("ветка не выбрана"));
+  }
+
+  function invalidateMerge() {
+    if (!mergeState || mergeState.applying || mergeState.loading || mergeState.picking) return;
+    mergeState.receipt = null;
+    $("mergePlan").hidden = true;
+    $("mergeConfirmHistory").checked = false;
+    $("mergeSaved").textContent = "";
+    message("mergeResult","");
+    syncMerge();
+  }
+
+  function openMerge(mode="local") {
+    if (!sessionSecret || $("mergeBtn").disabled || $("mergeModal").open) return;
+    mergeState = {tickets:{},loading:false,applying:false,picking:false,receipt:null};
+    mergeRequest++;
+    $("mergeMode").value = mode;
+    $("mergePolicy").value = "stop";
+    $("mergeUnrelated").checked = false;
+    $("mergeLeftRevision").value = $("mergeRightRevision").value = "WORKTREE";
+    $("mergeName").value = "merged-project";
+    for (const key of ["Left","Right","Destination"]) $("merge"+key+"Path").textContent = translate("Не выбрана");
+    for (const key of ["Left","Right"]) {
+      const list = $("merge"+key+"Refs"); list.replaceChildren();
+      for (const ref of ["WORKTREE","HEAD"]) { const option = document.createElement("option");option.value=ref;list.append(option); }
+    }
+    $("mergePlan").hidden = true;
+    $("mergeConfirmHistory").checked = false;
+    $("mergeSaved").textContent = "";
+    message("mergeResult","");
+    $("mergeModal").showModal();
+    syncMerge();
+  }
+
+  async function pickMergeFolder(key) {
+    const state = mergeState;
+    if (!state || state.picking || state.loading || state.applying) return;
+    const cap = key[0].toUpperCase()+key.slice(1), request = ++mergeRequest;
+    state.picking = true;
+    syncMerge();
+    try {
+      const ticket = await post("/merge/select-folder",{});
+      if (mergeState !== state || request !== mergeRequest || !$("mergeModal").open || ticket.cancelled) return;
+      if (typeof ticket.path !== "string" || !ticket.path || !/^[a-f0-9]{64}$/.test(ticket.proof) || !Number.isSafeInteger(ticket.expires))
+        throw new Error(translate("Выбор папки не подтверждён."));
+      state.tickets[key] = {path:ticket.path,proof:ticket.proof,expires:ticket.expires};
+      $("merge"+cap+"Path").textContent = ticket.path;
+      state.receipt = null; $("mergePlan").hidden = true; $("mergeConfirmHistory").checked = false;
+      if (key !== "destination") {
+        const list = $("merge"+cap+"Refs"); list.replaceChildren();
+        $("merge"+cap+"Revision").value = "WORKTREE";
+        const values = ["WORKTREE","HEAD"];
+        try {
+          const refs = await post("/changelog/refs",{folder:ticket.path});
+          if (Array.isArray(refs.refs)) values.push(...refs.refs.filter(r => typeof r.ref === "string").map(r => r.ref));
+        } catch { /* Plain folders have no Git refs. */ }
+        if (mergeState !== state || request !== mergeRequest || !$("mergeModal").open) return;
+        for (const ref of values) { const option=document.createElement("option");option.value=ref;list.append(option); }
+      }
+      message("mergeResult","");
+    } catch (error) { if (mergeState === state) message("mergeResult",error.message,"error"); }
+    finally { if (mergeState === state && request === mergeRequest) { state.picking=false;syncMerge(); } }
+  }
+
+  async function previewMerge() {
+    if ($("mergePreviewBtn").disabled) return;
+    if ($("mergeMode").value === "remote") {
+      if (!confirm(translate("Подготовить слияние с существующей веткой GitHub? Публикация будет выполнена только после отдельного подтверждения."))) return;
+      $("updateExisting").checked = true;
+      invalidatePreflight();
+      autoMerge = {policy:$("mergePolicy").value,allow_unrelated:$("mergeUnrelated").checked};
+      reviewRequired = true;
+      $("mergeModal").close();
+      showHome();
+      setWizardStep(3);
+      syncControls();
+      openReview();
+      return;
+    }
+    const state=mergeState, request=++mergeRequest, data=mergeData();
+    const tickets={...state.tickets};
+    state.loading=true;state.receipt=null;
+    $("mergePlan").hidden=true;$("mergeConfirmHistory").checked=false;
+    syncMerge();message("mergeResult","Готовим изолированный снимок…");
+    try {
+      const result=await post("/merge/preview",{data,tickets});
+      if (mergeState!==state || request!==mergeRequest || !$("mergeModal").open) return;
+      if (typeof result.blocked!=="boolean" || !validMergeConflicts(result.conflicts) ||
+          !Array.isArray(result.changes) || result.changes.length>8000 ||
+          result.changes.some(item=>!item || typeof item.path!=="string" || !["added","modified","deleted"].includes(item.status)) ||
+          !(result.base===null || isOid(result.base))) throw new Error(translate("Некорректный план слияния."));
+      if (!result.blocked) {
+        if (!isOid(result.tree) || !/^[a-f0-9]{64}$/.test(result.stamp) || !/^[a-f0-9]{64}$/.test(result.proof) ||
+            !Number.isSafeInteger(result.expires) || !Number.isSafeInteger(result.file_count)) throw new Error(translate("Результат слияния не подтверждён."));
+        state.receipt={data,tickets,stamp:result.stamp,proof:result.proof,expires:result.expires};
+        state.outputName=typeof result.output_name==="string"?result.output_name:data.name;
+      }
+      $("mergeSummary").textContent=translate("База: ")+(result.base?.slice(0,12)||translate("нет (независимые истории)"))+
+        " · A: "+(result.left_head?.slice(0,12)||translate("рабочие файлы"))+" · B: "+(result.right_head?.slice(0,12)||translate("рабочие файлы"))+
+        (result.blocked?"":translate(" · Итоговых файлов: ")+result.file_count+translate(" · Дерево ")+result.tree.slice(0,12));
+      renderMergeList("mergeConflicts",result.conflicts,conflictLabel,translate("Конфликтов нет."));
+      renderMergeList("mergeChanges",result.changes,item=>({added:"+",modified:"~",deleted:"−"})[item.status]+" "+item.path,translate("Нет изменений относительно B."));
+      $("mergePlan").hidden=false;
+      message("mergeResult",result.blocked?"Есть неразрешимые конфликты. Измените стратегию или источники.":translate("План готов. Результат: ")+state.outputName+translate(". Проверьте перед созданием."),result.blocked?"error":"ok");
+    } catch(error) {
+      if (mergeState===state && request===mergeRequest) message("mergeResult",error.message,"error");
+    } finally { if (mergeState===state && request===mergeRequest) {state.loading=false;syncMerge();} }
+  }
+
+  async function applyMerge() {
+    if ($("mergeApplyBtn").disabled) return;
+    const state=mergeState, receipt=state.receipt;
+    if (JSON.stringify(mergeData())!==JSON.stringify(receipt.data)) {invalidateMerge();return;}
+    if (!confirm(translate("Создать результат слияния ")+state.outputName+translate(" в ")+receipt.data.destination+translate("? Исходники останутся без изменений."))) return;
+    state.applying=true;syncMerge();message("mergeResult","Повторно проверяем и создаём объединённый проект…");
+    try {
+      const result=await post("/merge/apply",{...receipt,confirm:true,confirm_history:true});
+      if(result.ok!==true || typeof result.path!=="string" || !isOid(result.commit) || !isOid(result.tree)) throw new Error(translate("Создание не подтверждено."));
+      $("mergeSaved").textContent=result.path+translate(" · Коммит ")+result.commit.slice(0,12);
+      message("mergeResult",state.outputName===receipt.data.name?"Новый объединённый проект создан. Его можно выбрать в форме публикации.":"ZIP с объединённым проектом и Git-историей создан. Распакуйте в отдельную папку.","ok");
+      recordDashboardEvent("Создан объединённый локальный проект");
+    } catch(error) {
+      message("mergeResult",translate(error.message)+translate(" Повторите предпросмотр перед следующей попыткой."),"error");
+    } finally {state.applying=false;state.receipt=null;$("mergeConfirmHistory").checked=false;syncMerge();}
+  }
+
+  activate("mergeBtn",()=>openMerge());
+  activate("changesMergeBtn",()=>{$("changesModal").close();openMerge("remote");});
+  for (const key of ["left","right","destination"]) activate("merge"+key[0].toUpperCase()+key.slice(1)+"Btn",()=>pickMergeFolder(key));
+  activate("mergePreviewBtn",previewMerge);
+  activate("mergeApplyBtn",applyMerge);
+  for (const id of ["mergeMode","mergePolicy","mergeUnrelated","mergeLeftRevision","mergeRightRevision","mergeName"]) $(id).addEventListener("input",invalidateMerge);
+  $("mergeConfirmHistory").addEventListener("input",syncMerge);
+  $("mergeModal").addEventListener("close",()=>{if(!$("mergeModal").open){mergeRequest++;mergeState=null;syncMerge();}});
+
+  function recordDashboardEvent(text) {
+    dashEvents.unshift({text, time: new Date().toLocaleTimeString("ru-RU", {hour:"2-digit", minute:"2-digit"})});
+    dashEvents = dashEvents.slice(0, 5);
+    renderDashboardEvents();
+  }
+
+  function renderDashboardEvents() {
+    const list = $("dashActivity");
+    list.replaceChildren();
+    if (!dashEvents.length) {
+      const item=document.createElement("li");item.textContent=translate("Операций пока нет.");list.append(item);
+    }
+    for (const event of dashEvents) {
+      const item = document.createElement("li");
+      item.textContent = event.time + " · " + translate(event.text);
+      list.append(item);
     }
   }
 
-  themeBtn.addEventListener("click", () => {
-    const isDark = document.documentElement.dataset.theme === "dark";
-    if (isDark) {
-      document.documentElement.dataset.theme = "light";
-      try { window.localStorage?.setItem("portfolioforge-theme", "light"); } catch { }
-      themeBtn.querySelector("use").setAttribute("href", "#i-moon");
-    } else {
-      document.documentElement.dataset.theme = "dark";
-      try { window.localStorage?.setItem("portfolioforge-theme", "dark"); } catch { }
-      themeBtn.querySelector("use").setAttribute("href", "#i-sun");
+  function renderDashboard() {
+    const set = (id, value) => { $(id).textContent = value === null || value === undefined || value === "" ? "—" : String(value); };
+    const repo = selectedRepo && dashOverview?.full_name?.toLowerCase() === selectedRepo.toLowerCase() ? dashOverview : null;
+    const changes = dashReview?.revision === projectRevision ? dashReview : null;
+    const notes = folder && dashNotes?.source === folder ? dashNotes : null;
+    const status = preflightResult.dataset.state;
+    const name = $("projectName").value.trim();
+    const target = selectedRepo || (currentJob?.state==="succeeded" && startAttempt && currentJob.request_id===startAttempt.requestId && snapshotIsCurrent(startAttempt.data,startAttempt.revision) ? publishedRepoFullName : null);
+    set("heroProjectName", name || translate("Публикация проекта"));
+    set("heroProjectContext", target || translate("Репозиторий не выбран"));
+    if(currentPage==="homePage") set("sectionRepo",target||name);
+    set("metaRepo",target?.split("/")[1] || name);
+    set("metaOwner",target?.split("/")[0]);
+    set("metaVisibility",repo?.visibility ? translate(({public:"Публичный",private:"Закрытый",internal:"Внутренний"})[repo.visibility]||"Не указана") : null);
+    set("metaBranch",folder||target?$("repoBranch").value.trim():null);
+    set("metaCommit",repo?.commit ? [repo.commit.sha?.slice(0,12),repo.commit.title].filter(Boolean).join(" · ") : null);
+    set("metaRelease",repo?.release?.tag);
+    set("metaTarget",notes?.version);
+    $("metaStatus").dataset.state=status||"info";
+    set("metaStatus",translate(status==="ok"?"Проверка пройдена":status==="warning"?"Есть предупреждения":status==="error"?"Проверка не пройдена":"Проверка не выполнена"));
+    set("dashDefaultBranch", repo?.settings?.default_branch);
+    set("dashLatestRelease", repo?.release?.tag);
+    set("dashIssues", repo?.open_issues);
+    set("dashStars", repo?.stars);
+    set("dashForks", repo?.forks);
+    set("dashSize", repo?.size_kib);
+    set("dashReviewState", translate(changes ? "Последний проверенный снимок; перед отправкой повторная проверка" : "Снимок ещё не проверен"));
+    for (const [id,key] of [["dashFileCount","total"],["dashAdded","added"],["dashModified","modified"],["dashDeleted","deleted"]]) set(id, changes?.[key]);
+    set("dashNotes", notes?.body?.slice(0,12000) || translate("Черновик ещё не сформирован."));
+    set("dashReleaseTarget", notes?.version || translate("Версия не задана"));
+    set("dashReleaseFiles", notes?.count);
+    set("dashNotesRange", notes ? (notes.base?.slice(0,12) || translate("Начало истории")) + " → " + notes.target.slice(0,12) : null);
+    set("dashSelection", reviewReceipt && changes ? reviewReceipt.selected.length + translate(" из ") + changes.total : translate("Не подтверждён"));
+    for (const copy of document.querySelectorAll("[data-copy]")) {
+      const value = $(copy.dataset.copy).textContent;
+      if (copy.textContent !== value) copy.textContent = value;
+    }
+    $("dashStepRepo").dataset.done = String(!!folder && !!name);
+    $("dashStepSettings").dataset.done = String(!!folder && !!name && wizardStep > 1);
+    $("dashStepNotes").dataset.done = String(!!notes);
+    $("dashStepScan").dataset.done = String((status === "ok" || status === "warning") && (!reviewRequired || !!reviewReceipt));
+    const succeeded = currentJob?.state === "succeeded" && startAttempt && currentJob.request_id === startAttempt.requestId && snapshotIsCurrent(startAttempt.data,startAttempt.revision);
+    $("dashStepPublish").dataset.done = $("dashStepResult").dataset.done = String(!!succeeded);
+  }
+
+  // The wizard only controls presentation. The existing publication state machine
+  // remains the sole authority for cancellation, success and request recovery.
+  function syncWizard() {
+    const locked = startPending || isActive(currentJob);
+    if (locked) wizardStep = 4;
+    else if (wizardStep === 4) wizardStep = 3; // rejected or fenced start
+    const focused = document.activeElement;
+    const changed = wizardRenderedStep !== wizardStep;
+    wizardRenderedStep = wizardStep;
+    for (const panel of document.querySelectorAll("[data-wizard-panel]")) {
+      panel.hidden = !panel.dataset.wizardPanel.split(" ").includes(String(wizardStep));
+    }
+    for (const button of document.querySelectorAll("[data-wizard-step]")) {
+      const step = Number(button.dataset.wizardStep);
+      button.disabled = locked || step >= 4;
+      if (step === wizardStep) button.setAttribute("aria-current", "step");
+      else button.removeAttribute("aria-current");
+    }
+    $("wizardNavigation").hidden = wizardStep === 4;
+    $("wizardBackBtn").hidden = wizardStep === 0 || wizardStep >= 4;
+    $("wizardNextBtn").hidden = wizardStep === 3 || wizardStep === 4;
+    publishBtn.hidden = wizardStep !== 3;
+    uiText($("wizardNextBtn"), wizardStep === 5 ? "К проекту" : "Далее");
+    const runningLabel = {
+      validating: "Проверка данных", running: "Подготовка проекта",
+      cancelling: "Отмена публикации", committing: "Операция на GitHub"
+    }[currentJob?.state];
+    uiText($("wizardRunState"), runningLabel || "Ожидаем подтверждение сервера");
+    const resultLabel = {
+      succeeded: "Проект опубликован", cancelled: "Публикация отменена",
+      failed: "Публикация не выполнена", conflict: "Конфликт публикации",
+      uncertain: "Результат требует проверки"
+    }[currentJob?.state];
+    uiText($("wizardResultState"), resultLabel || "Результат публикации");
+    $("wizardResultState").dataset.state = currentJob?.state || "";
+    $("forgeDashboard").dataset.step = String(wizardStep);
+    if (currentPage === "homePage" && !document.querySelector("dialog[open]") &&
+        changed && focused && (focused === document.body || focused.closest("#forgeDashboard,.forge-steps"))) {
+      document.querySelector(".wizard-panel:not([hidden]) h2")?.focus();
+    }
+  }
+
+  function setWizardStep(step, focus = false) {
+    if (startPending || isActive(currentJob) || !Number.isInteger(step) || step < 0 || step > 3) return;
+    if (wizardStep === 5 && step !== 5) message("publishMessage", "");
+    wizardStep = step;
+    syncWizard();
+    renderDashboard();
+    if (focus && currentPage === "homePage") {
+      document.querySelector(".wizard-panel:not([hidden]) h2")?.focus();
+    }
+  }
+
+  for (const button of document.querySelectorAll("[data-wizard-step]")) {
+    button.addEventListener("click", () => setWizardStep(Number(button.dataset.wizardStep), true));
+  }
+  activate("wizardBackBtn", () => setWizardStep(wizardStep - 1, true));
+  activate("wizardNextBtn", () => setWizardStep(wizardStep === 5 ? 0 : wizardStep + 1, true));
+
+  const pageTitles = {homePage:"Главная", settingsPage:"Настройки", libraryDrawer:"Библиотека", reposPage:"Репозитории"};
+  const pageNavigation = {homePage:"dashboard", settingsPage:"app-settings", libraryDrawer:"library", reposPage:"repos"};
+  function showPage(page) {
+    if (!Object.hasOwn(pageTitles, page)) return;
+    currentPage = page;
+    for (const id of Object.keys(pageTitles)) $(id).hidden = id !== page;
+    for (const button of $("forgeNav").querySelectorAll("[data-nav]")) {
+      if (button.dataset.nav === pageNavigation[page]) {
+        button.setAttribute("aria-current", "page");
+        button.hidden = false;
+      } else button.removeAttribute("aria-current");
+    }
+    $("sectionTitle").textContent = translate(pageTitles[page]);
+    $("sectionRepo").textContent = page === "homePage" ? (selectedRepo || $("projectName").value.trim()) : page === "reposPage" ? browseTarget || "" : "";
+    document.querySelector("body > main.wrap").scrollTop = 0;
+  }
+  function showHome() { showPage("homePage"); }
+  function openSettings() {
+    showPage("settingsPage");
+    renderAccountList();
+  }
+  activate("appSettingsBtn", openSettings);
+  activate("accountSwitchBtn", () => {
+    openSettings();
+    $("settingsAccounts").focus();
+  });
+  activate("settingsUpdateBtn", openUpdate);
+  activate("openReposBtn", () => openBrowse());
+  $("librarySearch").addEventListener("input", applyLibraryFilter);
+  function applyLibraryFilter() {
+    const query = $("librarySearch").value.trim().toLocaleLowerCase();
+    const filtered = libraryItems.filter(repo => (canonicalRepo(repo) || repo.name || "").toLocaleLowerCase().includes(query));
+    renderRepos(filtered, librarySaved);
+    if (query && !filtered.length && libraryItems.length) message("libraryResult", "Совпадений нет.");
+    else if (filtered.length) message("libraryResult", "");
+  }
+
+  const searchHidden = window.matchMedia("(max-width:740px), (max-height:560px)");
+  searchHidden.addEventListener("change", () => {
+    if (searchHidden.matches) {
+      $("forgeSearch").value = "";
+      for (const button of $("forgeNav").querySelectorAll("button")) button.hidden = false;
     }
   });
+
+  function forgeSettings() {
+    if (!sessionSecret) return;
+    if (selectedRepo) openRepoOverview(selectedRepo);
+    else $("openLibraryBtn").click();
+  }
+
+  document.querySelector('[data-nav="dashboard"]').addEventListener("click", showHome);
+  document.querySelector('[data-nav="settings"]').addEventListener("click", forgeSettings);
+  for (const button of $("forgeNav").querySelectorAll("button")) {
+    button.setAttribute("aria-label", button.textContent.trim());
+    button.title = button.textContent.trim();
+  }
+  function filterNavigation() {
+    const query = $("forgeSearch").value.trim().toLocaleLowerCase("ru-RU");
+    for (const button of $("forgeNav").querySelectorAll("button")) button.hidden = button.id !== "reviewChangesBtn" && !button.textContent.toLocaleLowerCase(uiLanguage).includes(query);
+  }
+  $("forgeSearch").addEventListener("input", filterNavigation);
+  document.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !searchHidden.matches && !document.querySelector("dialog[open]")) {
+      event.preventDefault();
+      $("forgeSearch").focus();
+    }
+  });
+
+  function openBrowse(target = null) {
+    if (!sessionSecret || !accountReady || accountChanging) return;
+    showPage("reposPage");
+    if (target && validReleaseRepo(target)) {
+      browseTarget = target;
+      loadBrowse(target);
+    } else {
+      browseRequest++;
+      browseTarget = null; browseData = null;
+      $("repoBrowseContent").hidden = true;
+      $("repoBrowseName").textContent = translate("Репозиторий не выбран");
+      $("repoBrowseDescription").textContent = "";
+      $("repoBrowseSearch").value = "";
+      message("repoBrowseResult", "");
+    }
+    loadBrowseList(true);
+  }
+
+  function renderBrowseList() {
+    const list = $("repoBrowseList"), query = $("repoBrowseSearch").value.trim().toLocaleLowerCase();
+    list.replaceChildren();
+    for (const repo of browseItems) {
+      if (!validReleaseRepo(repo.full_name) || !repo.full_name.toLocaleLowerCase().includes(query)) continue;
+      const button = repoAction(repo.full_name, () => {
+        browseTarget = repo.full_name;
+        loadBrowse(browseTarget);
+        renderBrowseList();
+      });
+      button.classList.add("repo-browser-item");
+      if (browseTarget?.toLowerCase() === repo.full_name.toLowerCase()) button.setAttribute("aria-current","true");
+      list.append(button);
+    }
+    if (!list.childElementCount) {
+      const empty = document.createElement("p"); empty.className="hint";
+      empty.textContent = translate(query ? "Совпадений нет." : "В аккаунте нет репозиториев.");
+      list.append(empty);
+    }
+    $("repoBrowseMore").hidden = !browseMore;
+  }
+
+  async function loadBrowseList(reset) {
+    const request = ++browseListRequest, credential = accountGeneration;
+    if (reset) {
+      browseItems = []; browsePageNumber = 1; browseMore = false;
+      $("repoBrowseList").replaceChildren();
+    }
+    const page = browsePageNumber;
+    $("repoBrowseMore").disabled = true;
+    message("repoBrowseListResult", "Загружаем репозитории…");
+    try {
+      const result = await api("/repos/browse-list?page=" + page);
+      if (request !== browseListRequest || credential !== accountGeneration) return;
+      if (!Array.isArray(result.repos) || result.repos.length > 50 || typeof result.more !== "boolean") throw new Error(translate("Некорректный список репозиториев."));
+      const prior = new Set(browseItems.map(repo=>repo.full_name?.toLowerCase()));
+      browseItems.push(...result.repos.filter(repo=>validReleaseRepo(repo.full_name)&&!prior.has(repo.full_name.toLowerCase())));
+      browseMore = result.more && page < 100;
+      browsePageNumber = page + 1;
+      renderBrowseList();
+      message("repoBrowseListResult", "");
+    } catch (error) {
+      if (request === browseListRequest) message("repoBrowseListResult", error.message, "error");
+    } finally { if (request === browseListRequest) syncControls(); }
+  }
+
+  function renderBrowse(result) {
+    const repo = result.repo;
+    if (!repo || !validReleaseRepo(repo.full_name) || repo.full_name.toLowerCase() !== browseTarget.toLowerCase() ||
+        !Number.isSafeInteger(repo.id) || !Array.isArray(result.branches) || !Array.isArray(result.items) ||
+        result.items.length > 1000 || typeof result.path !== "string" ||
+        typeof result.branch !== "string" || !["files","commits","releases"].includes(result.view) ||
+        !(result.head === null || isOid(result.head)) ||
+        !(result.text === null || typeof result.text === "string")) throw new Error(translate("Некорректный ответ просмотра репозитория."));
+    browseData = result;
+    $("repoBrowseName").textContent = repo.full_name;
+    $("repoBrowseDescription").textContent = repo.description || "";
+    $("sectionRepo").textContent = repo.full_name;
+    $("repoBrowseVisibility").textContent = translate(({public:"Публичный",private:"Закрытый",internal:"Внутренний"})[repo.visibility] || "Не указана");
+    $("repoBrowseLanguage").textContent = repo.language || "—";
+    $("repoBrowseHead").textContent = result.head?.slice(0,12) || "—";
+    $("repoBrowseBranch").value = result.branch;
+    const choices = $("repoBrowseBranches"); choices.replaceChildren();
+    for (const branch of result.branches) if (typeof branch === "string") {
+      const option = document.createElement("option");option.value = branch;choices.append(option);
+    }
+    for (const [view, tab, panel] of [["files","repoFilesTab","repoFilesPanel"],["commits","repoCommitsTab","repoCommitsPanel"],["releases","repoReleasesTab","repoReleasesPanel"]]) {
+      $(tab).setAttribute("aria-pressed", String(view === result.view));$(panel).hidden = view !== result.view;
+    }
+    $("repoBrowsePath").textContent = "/" + result.path;
+    $("repoBrowseUp").disabled = !result.path;
+    $("repoBrowseFileText").hidden = result.text === null;
+    $("repoBrowseFileText").textContent = result.text ?? "";
+    const list = $(result.view === "files" ? "repoBrowseFiles" : result.view === "commits" ? "repoCommitsPanel" : "repoReleasesPanel");
+    list.replaceChildren();
+    for (const item of result.items) {
+      if (!item || typeof item !== "object") continue;
+      if (result.view === "files" && typeof item.name === "string") {
+        const name = item.name, row = document.createElement("div");row.className="repo-browser-item";
+        const button = repoAction((item.kind==="dir"?"📁 ":"") + name, () => loadBrowse(browseTarget,result.branch,[result.path,name].filter(Boolean).join("/"),"files"));
+        button.disabled = item.kind !== "dir" && item.kind !== "file" || item.kind==="file" && (!Number.isSafeInteger(item.size)||item.size>262144);
+        row.append(button);
+        const info=document.createElement("small");info.textContent=item.kind==="unsupported"?translate("Не поддерживается"):item.kind==="file"&&Number.isFinite(item.size)?item.size+" B":"";
+        row.append(info);list.append(row);
+      } else if (result.view === "commits" && isOid(item.sha)) {
+        const row=document.createElement("div");row.className="repo-browser-item";
+        row.textContent=item.sha.slice(0,12)+" · "+(typeof item.title==="string"?item.title:"");list.append(row);
+      } else if (result.view==="releases" && typeof item.tag==="string") {
+        const row=document.createElement("div");row.className="repo-browser-item";
+        row.textContent=item.tag+" · "+(typeof item.title==="string"?item.title:"")+(item.draft?" · "+translate("Черновик"):"")+(item.prerelease?" · Pre-release":"");list.append(row);
+      }
+    }
+    if (!result.items.length && result.text===null) {
+      const empty=document.createElement("p");empty.className="hint";empty.textContent=translate("Нет данных.");list.append(empty);
+    }
+    $("repoBrowseContent").hidden=false;
+    message("repoBrowseResult", result.limited || result.branches_limited ? "Показана первая часть списка; ветку можно ввести вручную." : "");
+    syncControls();
+  }
+
+  async function loadBrowse(target, branch="", path="", view="files") {
+    if (!validReleaseRepo(target) || accountChanging) return;
+    const request=++browseRequest, credential=accountGeneration;
+    browseTarget=target; browseData=null;
+    $("repoBrowseContent").hidden=true;
+    $("repoBrowseName").textContent=target;
+    $("repoBrowseDescription").textContent="";
+    message("repoBrowseResult","Загружаем репозиторий…");
+    syncControls();
+    try {
+      const query=new URLSearchParams({full_name:target,branch,path,view});
+      const result=await api("/repos/browse?"+query);
+      if(request!==browseRequest||credential!==accountGeneration||browseTarget!==target) return;
+      renderBrowse(result);
+    } catch(error) {
+      if(request===browseRequest) {
+        message("repoBrowseResult",error.message,"error");
+        // Preserve the last successful snapshot as a navigable read-only state on a failed path.
+        $("repoBrowseContent").hidden=true;
+      }
+    } finally { if(request===browseRequest) syncControls(); }
+  }
+
+  $("repoBrowseSearch").addEventListener("input",renderBrowseList);
+  activate("repoBrowseMore",()=>loadBrowseList(false));
+  activate("repoBrowseRefresh",()=>{loadBrowseList(true);if(browseTarget)loadBrowse(browseTarget);});
+  activate("repoBrowseUse",()=>{
+    if(!browseData||$("repoBrowseUse").disabled)return;
+    const selected=browseData;
+    fillProject(selected.repo);
+    $("repoBranch").value=selected.branch;
+    invalidatePreflight();
+  });
+  activate("repoBrowseSettings",()=>{if(browseData)openRepoOverview(browseData.repo.full_name);});
+  activate("repoBrowseBranchGo",()=>{if(browseData)loadBrowse(browseTarget,$("repoBrowseBranch").value.trim(),"","files");});
+  activate("repoBrowseUp",()=>{if(browseData)loadBrowse(browseTarget,browseData.branch,browseData.path.split("/").slice(0,-1).join("/"),"files");});
+  for(const [id,view] of [["repoFilesTab","files"],["repoCommitsTab","commits"],["repoReleasesTab","releases"]])
+    activate(id,()=>{if(browseData)loadBrowse(browseTarget,browseData.branch,"",view);});
+
+  let homeOverviewRequest=0;
+  async function refreshHomeOverview(target) {
+    const request=++homeOverviewRequest, credential=accountGeneration;
+    if(!validReleaseRepo(target)) return;
+    dashOverview=null;renderDashboard();
+    try {
+      const result=await api("/repos/overview?full_name="+encodeURIComponent(target));
+      if(request!==homeOverviewRequest||credential!==accountGeneration||selectedRepo?.toLowerCase()!==target.toLowerCase())return;
+      if(result.repo?.full_name?.toLowerCase()!==target.toLowerCase())return;
+      dashOverview=result.repo;
+      renderDashboard();
+    } catch { /* Leave unavailable data blank, never invent a value. */ }
+  }
+
+  function validAccount(value) {
+    return value && Number.isSafeInteger(value.id) && value.id > 0 &&
+      typeof value.login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(value.login);
+  }
+
+  function renderAccount() {
+    $("accountName").textContent = account?.name || translate("Аккаунт GitHub");
+    $("accountLogin").textContent = account ? "@" + account.login : translate("Не подключён");
+    $("topAccount").textContent = $("accountLogin").textContent;
+    $("accountBio").textContent = account?.bio || "";
+    $("accountBio").hidden = !account?.bio;
+    const details = $("accountDetails");
+    details.replaceChildren();
+    details.hidden = !account;
+    if (account) {
+      for (const [label, key] of [[translate("Компания"),"company"],[translate("Местоположение"),"location"],[translate("Сайт"),"blog"],
+          ["X / Twitter","twitter_username"],[translate("Публичные репозитории"),"public_repos"],
+          [translate("Публичные Gists"),"public_gists"],[translate("Подписчики"),"followers"],[translate("Подписки"),"following"],[translate("На GitHub с"),"created_at"]]) {
+        const value = account[key];
+        if (typeof value !== "string" && typeof value !== "number") continue;
+        if (value === "") continue;
+        const dt = document.createElement("dt"), dd = document.createElement("dd");
+        dt.textContent = label;
+        dd.textContent = key === "created_at" ? String(value).slice(0,10) : String(value);
+        details.append(dt,dd);
+      }
+    }
+    syncProfile();
+  }
+
+  function syncProfile() {
+    const ready = !!sessionSecret && accountReady && !accountChanging && !tokenSaving && !profileSaving;
+    $("accountRefreshBtn").disabled = !ready || accountLoading;
+    $("profileBtn").disabled = !ready || !account || accountLoading;
+    $("profileReloadBtn").disabled = !ready || profileLoading || !account;
+    const edit = ready && !profileLoading && !!profileReceipt;
+    $("profileReadmeEditor").readOnly = !edit;
+    $("profileConfirm").disabled = !edit;
+    $("profilePreviewBtn").disabled = !edit;
+    $("profileSaveBtn").disabled = !edit || !$("profileConfirm").checked ||
+      $("profileReadmeEditor").value === profileReceipt?.original ||
+      isActive(currentJob) || startPending || releaseCreating || releaseWriting || libraryWriting || overviewWriting;
+  }
+
+  async function loadAccount() {
+    if (!sessionSecret || tokenSaving || profileSaving) return;
+    const request = ++accountRequest;
+    accountLoading = true; account = null;
+    profileRequest++; profileReceipt = null; profileLoading = false;
+    renderAccount();
+    message("accountResult", "Загружаем аккаунт…");
+    try {
+      const result = await api("/profile");
+      if (request !== accountRequest) return;
+      if (!validAccount(result.account)) throw new Error(translate("Аккаунт не подтверждён."));
+      if(accountDirectoryState?.managed && result.account.id!==accountDirectoryState.active) throw new Error(translate("Аккаунт не подтверждён."));
+      account = result.account;
+      tokenStatus(true, "GitHub подключён");
+      message("accountResult", "");
+    } catch (error) {
+      if (request !== accountRequest) return;
+      tokenStatus(false, "Аккаунт GitHub недоступен");
+      message("accountResult", error.message, "error");
+    } finally {
+      if (request === accountRequest) { accountLoading = false; renderAccount(); renderAccountList(); syncControls(); }
+    }
+  }
+
+  function confirmProfileDiscard() {
+    return profileBaseline === null || $("profileReadmeEditor").value === profileBaseline ||
+      confirm(translate("Отбросить несохранённые изменения README профиля?"));
+  }
+
+  async function loadProfileReadme() {
+    if (!account || profileSaving || !$("profileModal").open) return;
+    if (!confirmProfileDiscard()) return;
+    const request = ++profileRequest, accountId = account.id, login = account.login;
+    profileReceipt = null; profileLoading = true;
+    // Keep the existing draft until a replacement is successfully loaded.
+    $("profileConfirm").checked = false;
+    $("profilePreview").hidden = true;
+    $("profilePreview").srcdoc = "";
+    message("profileResult", "Загружаем README…"); syncProfile();
+    try {
+      const result = await api("/profile/readme");
+      if (request !== profileRequest || !$("profileModal").open) return;
+      const identity = result.identity;
+      if (!identity || identity.account_id !== accountId || identity.login !== login ||
+          !Number.isSafeInteger(identity.repo_id) || !isOid(identity.head) ||
+          !(identity.sha === null || isOid(identity.sha)) || typeof identity.branch !== "string" ||
+          typeof result.content !== "string" || !/^[a-f0-9]{64}$/.test(result.proof) ||
+          !Number.isSafeInteger(result.expires)) throw new Error(translate("Не удалось подтвердить профильный README."));
+      profileReceipt = {identity, proof:result.proof, expires:result.expires, original:result.content};
+      $("profileIdentity").textContent = login + "/" + login + " · " + identity.branch;
+      $("profileReadmeEditor").value = result.content;
+      profileBaseline = result.content;
+      $("profileEditorPanel").hidden = false;
+      message("profileResult", identity.sha === null ? "README отсутствует. Можно создать файл в существующем профильном репозитории." : "");
+    } catch (error) {
+      if (request === profileRequest) message("profileResult", error.message, "error");
+    } finally {
+      if (request === profileRequest) { profileLoading = false; syncProfile(); }
+    }
+  }
+
+  async function saveProfileReadme() {
+    if ($("profileSaveBtn").disabled || !profileReceipt) return;
+    const receipt = profileReceipt, content = $("profileReadmeEditor").value;
+    if (new TextEncoder().encode(content).length > 262144) {
+      message("profileResult", "README превышает 256 КиБ.", "error"); return;
+    }
+    if (!confirm(translate("Сохранить публичный README в ") + receipt.identity.login + "/" + receipt.identity.login + "?")) return;
+    profileSaving = true; syncControls();
+    message("profileResult", "Сохраняем на GitHub…");
+    try {
+      const result = await post("/profile/readme", {identity:receipt.identity, proof:receipt.proof,
+        expires:receipt.expires, content, confirm:true});
+      if (result.ok !== true) throw new Error(translate("Сохранение не подтверждено."));
+      profileBaseline = content;
+      message("profileResult", result.changed ? "README профиля сохранён." : "Изменений нет.", "ok");
+      if (result.changed) recordDashboardEvent("README профиля сохранён");
+    } catch (error) {
+      message("profileResult", translate(error.message) + translate(" Черновик сохранён в редакторе. Скопируйте текст перед повторной загрузкой."), "error");
+    } finally {
+      // Keep draft text visible after failure, but never reuse a stale receipt.
+      profileReceipt = null; profileSaving = false; $("profileConfirm").checked = false; syncControls();
+    }
+  }
+
+  activate("accountRefreshBtn", loadAccount);
+  activate("profileBtn", () => {
+    if (!account || $("profileBtn").disabled) return;
+    $("profileIdentity").textContent = "@" + account.login;
+    $("profileLink").href = "https://github.com/" + account.login;
+    $("profileModal").showModal(); loadProfileReadme();
+  });
+  activate("profileReloadBtn", loadProfileReadme);
+  activate("profileSaveBtn", saveProfileReadme);
+  activate("profilePreviewBtn", () => {
+    if ($("profilePreviewBtn").disabled) return;
+    $("profilePreview").hidden = false;
+    renderPreview($("profileReadmeEditor").value, "profilePreview", false);
+  });
+  $("profileConfirm").addEventListener("change", syncProfile);
+  $("profileReadmeEditor").addEventListener("input", () => {
+    $("profileConfirm").checked = false;
+    if (!$("profilePreview").hidden) renderPreview($("profileReadmeEditor").value, "profilePreview", false);
+    syncProfile();
+  });
+  $("profileModal").addEventListener("close", () => {
+    profileRequest++; profileLoading = false; profileReceipt = null; profileBaseline = null;
+    $("profileReadmeEditor").value = ""; $("profilePreview").srcdoc = "";
+    $("profileEditorPanel").hidden = true; $("profileConfirm").checked = false;
+    syncProfile();
+  });
+
+  function translate(value) { return window.PortfolioForgeI18n?.t(value, uiLanguage) ?? value; }
+  function applyTheme(theme) {
+    const dark=theme==="dark";
+    document.documentElement.dataset.theme=dark?"dark":"light";
+    themeBtn.querySelector("use").setAttribute("href",dark?"#i-sun":"#i-moon");
+    $("themeLabel").textContent=translate(dark?"Тёмная тема":"Светлая тема");
+  }
+  function applyLanguage(language) {
+    uiLanguage=language==="en"?"en":"ru";
+    document.documentElement.lang=uiLanguage;
+    $("languageSelect").value=uiLanguage;
+    window.PortfolioForgeI18n?.apply(uiLanguage);
+    applyTheme(document.documentElement.dataset.theme);
+    for(const button of $("forgeNav").querySelectorAll("button")) {
+      button.setAttribute("aria-label",button.textContent.trim());button.title=button.textContent.trim();
+    }
+    filterNavigation();
+    $("sectionTitle").textContent=translate(pageTitles[currentPage]);
+    renderDashboard();
+    renderAccount();
+    renderAccountList();
+    renderDashboardEvents();
+    if(currentPage==="libraryDrawer" && libraryItems.length)applyLibraryFilter();
+    if(currentPage==="reposPage" && browseData)renderBrowse(browseData);
+    syncControls();
+  }
+  function initTheme() {
+    let saved=null, lang=null;
+    try {saved=window.localStorage?.getItem("portfolioforge-theme");lang=window.localStorage?.getItem("portfolioforge-language");}catch{}
+    applyTheme(saved==="dark"||(!saved&&window.matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light");
+    applyLanguage(lang==="en"?"en":"ru");
+  }
+  async function loadPreferences() {
+    const request=preferenceRequest;
+    try {
+      const data=await api("/app/preferences");
+      if(request!==preferenceRequest)return;
+      if(["light","dark"].includes(data.theme))applyTheme(data.theme);
+      if(["ru","en"].includes(data.language))applyLanguage(data.language);
+    } catch { /* Existing local preference remains usable. */ }
+  }
+  function savePreferences() {
+    preferenceRequest++;
+    const value={theme:document.documentElement.dataset.theme,language:uiLanguage};
+    try {window.localStorage?.setItem("portfolioforge-theme",value.theme);window.localStorage?.setItem("portfolioforge-language",value.language);}catch{}
+    if(!accountReady||accountChanging)return;
+    preferenceChain=preferenceChain.catch(()=>{}).then(async()=>{
+      try { await post("/app/preferences",value);message("preferencesResult",""); }
+      catch(error){message("preferencesResult",error.message,"error");}
+    });
+  }
+  themeBtn.addEventListener("click",()=>{applyTheme(document.documentElement.dataset.theme==="dark"?"light":"dark");savePreferences();});
+  $("languageSelect").addEventListener("change",()=>{applyLanguage($("languageSelect").value);savePreferences();});
 
   $("releaseTabTags").addEventListener("click", () => switchReleaseTab("tags"));
   $("releaseTabChangelog").addEventListener("click", () => switchReleaseTab("changelog"));
@@ -2224,17 +3242,40 @@
   });
   $("releaseChangelogSaveBtn").addEventListener("click", saveReleaseChangelog);
   $("releaseAssetUploadBtn").addEventListener("click", uploadReleaseAsset);
+  function invalidateReleaseTarget() {
+    releaseResolveRequest++;
+    releaseTagsRequest++;
+    releaseResolving = false;
+    currentReleaseRepo = "";
+    resetReleaseSelection();
+    $("releaseTagsList").replaceChildren();
+    switchReleaseTab("tags");
+  }
+  $("releaseRepoName").addEventListener("input", () => {
+    if (releaseWriting || releaseCreating) return;
+    invalidateReleaseTarget();
+    message("releaseTagsResult", "Подтвердите имя репозитория.");
+  });
+  $("releaseModal").addEventListener("close", () => {
+    if (!$("releaseModal").open) invalidateReleaseTarget();
+  });
   $("releaseRepoName").addEventListener("change", async () => {
     if (releaseWriting || releaseCreating) return;
     const name = $("releaseRepoName").value.trim();
+    invalidateReleaseTarget();
     currentReleaseRepo = name;
-    resetReleaseSelection();
-    switchReleaseTab("tags");
+    syncControls();
     $("releaseRepoInfo").hidden = true;
     await loadReleaseTags();
   });
   $("viewTagsBtn").addEventListener("click", () => {
-    openReleaseModal(selectedRepo || publishedRepoFullName || "");
+    // A successful job may belong to a prior project or restored session.
+    // Only an exact current, locally initiated publication snapshot wins.
+    const known = startAttempt && currentJob?.state === "succeeded" &&
+      currentJob.request_id === startAttempt.requestId &&
+      snapshotIsCurrent(startAttempt.data, startAttempt.revision) &&
+      validReleaseRepo(publishedRepoFullName);
+    openReleaseModal(known ? publishedRepoFullName : "");
   });
 
   $("pushConflictMergeBtn").addEventListener("click", () => resolvePushConflict("merge"));
@@ -2255,18 +3296,13 @@
     delete window.portfolioForgeStart;
     $("desktopSessionNotice").hidden = true;
     syncControls();
-    restoreLastFolder();
-    connectLogs();
-    checkToken();
-    refreshPublication();
+    initializeAccounts();
     // Recover even when WS delivery fails or the initial POST response is lost.
     setInterval(() => {
+      if(!accountReady||accountChanging)return;
       if (startAttempt?.recovering) resolveSubmission(startAttempt);
       if (currentVersion < 0 || startPending || isActive(currentJob) ||
           logsSocket?.readyState !== WebSocket.OPEN) refreshPublication();
     }, 2000);
-    api("/last-published").then(({ url }) => {
-      if (!currentJob && !startPending && currentVersion <= 0) showRepoLink(url);
-    }).catch(() => {});
   };
 })();

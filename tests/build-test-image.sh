@@ -13,8 +13,8 @@ root = Path.cwd()
 files = [
     Path(name) for name in (
         "Dockerfile.test", "requirements.txt", "app.py", "github_manager.py",
-        "readme_generator.py", "changelog_generator.py", "local_output.py", "project_templates.py", "update_checker.py", "git_sync.py", "project_scan.py", "static/icon.png",
-        "static/script.js", "static/style.css", "templates/index.html",
+        "readme_generator.py", "changelog_generator.py", "local_output.py", "project_templates.py", "update_checker.py", "merge_engine.py", "account_store.py", "git_sync.py", "project_scan.py", "static/icon.png",
+        "static/script.js", "static/i18n.js", "static/style.css", "templates/index.html",
     )
 ]
 for pattern in ("tests/*.py", "static/vendor/*.js", "static/vendor/*.md",

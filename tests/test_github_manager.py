@@ -1410,3 +1410,243 @@ def test_reviewed_transport_has_exact_https_and_no_inherited_git_configuration(t
     result = subprocess.run(["git", "config", "--get-urlmatch", "http.extraHeader", url],
                             cwd=tmp_path, env=env, capture_output=True, check=True, text=True)
     assert result.stdout.strip() == env["GIT_CONFIG_VALUE_0"]
+
+
+def test_auto_merge_review_resolves_conflicts_with_lease(tmp_path):
+    from github_manager import GitMergeBlocked
+    manager, user, _, source, remote = reviewed_existing_fixture(tmp_path)
+    (remote / "modify.txt").write_text("remote version\n")
+    reviewed_git(remote, "add", "modify.txt")
+    reviewed_git(remote, "commit", "-m", "Overlap")
+    # Keep the modify/delete case separate from possible rename detection.
+    (source / "delete.txt").write_text("remove me\n")
+    index = (source / ".git/index").read_bytes()
+    options = {"policy": "stop", "allow_unrelated": False}
+    with pytest.raises(GitMergeBlocked) as exc:
+        manager.preview_publication("project", str(source), "main",
+            readme_content=None, update_if_exists=True, auto_merge=options)
+    assert exc.value.conflicts[0]["path"] == "modify.txt"
+    options["policy"] = "local"
+    preview = manager.preview_publication("project", str(source), "main",
+        readme_content=None, update_if_exists=True, auto_merge=options)
+    assert not preview["partial_allowed"] and preview["history_transfer"]
+    assert preview["merge_conflicts"][0]["resolution"] == "local"
+    paths = [f["path"] for f in preview["files"]]
+    pushes = intercept_reviewed_push(manager, remote)
+    with pytest.raises(GitPushError):
+        manager.create_and_push_repo("project", "", str(source), update_if_exists=True,
+            auto_merge=options, review=reviewed_selection(preview, *paths))
+    assert not pushes
+    manager.create_and_push_repo("project", "", str(source), update_if_exists=True,
+        auto_merge=options, review=reviewed_selection(preview, *paths, confirm_history=True))
+    assert len(pushes) == 1
+    assert f"--force-with-lease=refs/heads/main:{preview['target']}" in pushes[0]["args"]
+    assert reviewed_git(remote, "show", "HEAD:modify.txt") == b"changed\n"
+    assert "remote.txt" in pushes[0]["tree"]
+    assert (source / ".git/index").read_bytes() == index
+    user.create_repo.assert_not_called()
+
+
+def test_auto_merge_review_blocks_stale_target(tmp_path):
+    manager, _, _, source, remote = reviewed_existing_fixture(tmp_path)
+    options = {"policy": "local", "allow_unrelated": False}
+    preview = manager.preview_publication("project", str(source), "main",
+        readme_content=None, update_if_exists=True, auto_merge=options)
+    (remote / "remote.txt").write_text("new remote data")
+    reviewed_git(remote, "add", ".")
+    reviewed_git(remote, "commit", "-m", "New remote change")
+    pushes = intercept_reviewed_push(manager)
+    with pytest.raises(GitPushError):
+        manager.create_and_push_repo("project", "", str(source), update_if_exists=True,
+            auto_merge=options, review=reviewed_selection(preview, *(f["path"] for f in preview["files"]), confirm_history=True))
+    assert not pushes
+
+
+def _fixture_blob_sha(text):
+    import hashlib
+    raw = text.encode("utf-8")
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+def _profile_fixture(monkeypatch, *, mode="100644", content="# Old", missing=False, private=False):
+    import base64
+    manager = GitHubManager(env_path="/nonexistent/.env")
+    manager.token = "dummy_profile_fixture"
+    sha = _fixture_blob_sha(content)
+    prefix = "/repos/fixture-user/fixture-user"
+    requests = []
+    def request(method, path, payload=None, **kwargs):
+        requests.append((method, path, payload))
+        if path == "/user":
+            return {"id": 123, "login": "fixture-user", "name": "Fixture", "followers": 0, "private_token": "dummy_private_fixture"}
+        if path == prefix:
+            return {"id": 456, "full_name":"fixture-user/fixture-user", "owner":{"id":123}, "private":private, "archived":False, "default_branch":"main"}
+        if path == prefix + "/branches/main":
+            return {"name":"main", "commit":{"sha":"a"*40, "commit":{"tree":{"sha":"b"*40}}}}
+        if path == prefix + "/git/trees/" + "b"*40:
+            return {"sha":"b"*40,"truncated":False,"tree":[] if missing else [{"path":"README.md","type":"blob","mode":mode,"sha":sha}]}
+        if method == "GET" and path == prefix + "/contents/README.md?ref=" + "a"*40:
+            return {"sha":sha,"type":"file","path":"README.md","encoding":"base64","size":len(content.encode()),"content":base64.b64encode(content.encode()).decode()}
+        if method == "PUT" and path == prefix + "/contents/README.md":
+            return {"content":{"path":"README.md","sha":_fixture_blob_sha(base64.b64decode(payload["content"]).decode())}}
+        raise AssertionError((method,path))
+    monkeypatch.setattr(manager, "_profile_api", request)
+    return manager, requests
+
+
+def test_profile_account_whitelist_and_existing_readme(monkeypatch):
+    manager, requests = _profile_fixture(monkeypatch)
+    account = manager.profile_account()
+    assert account["login"] == "fixture-user" and account["followers"] == 0
+    assert "private_token" not in account
+    identity, content = manager.profile_readme()
+    assert content == "# Old" and identity["sha"] == _fixture_blob_sha(content)
+    assert manager.save_profile_readme(identity, "# New") is True
+    puts = [r for r in requests if r[0] == "PUT"]
+    assert len(puts) == 1 and puts[0][1] == "/repos/fixture-user/fixture-user/contents/README.md"
+    assert puts[0][2]["sha"] == identity["sha"] and puts[0][2]["branch"] == "main"
+
+
+def test_profile_creation_and_stale_identity(monkeypatch):
+    from github_manager import RepositorySettingsError
+    manager, requests = _profile_fixture(monkeypatch, missing=True)
+    identity, content = manager.profile_readme()
+    assert identity["sha"] is None and content == ""
+    with pytest.raises(RepositorySettingsError):
+        manager.save_profile_readme({**identity, "repo_id": 999}, "# New")
+    assert not any(r[0] == "PUT" for r in requests)
+    assert manager.save_profile_readme(identity, "# New")
+    assert "sha" not in requests[-1][2]
+
+
+@pytest.mark.parametrize("kwargs", [{"mode":"120000"}, {"private":True}])
+def test_profile_refuses_symlink_or_private_repo(monkeypatch, kwargs):
+    from github_manager import RepositorySettingsError
+    manager, requests = _profile_fixture(monkeypatch, **kwargs)
+    with pytest.raises(RepositorySettingsError):
+        manager.profile_readme()
+    assert not any(r[0] == "PUT" for r in requests)
+
+
+def test_profile_transport_refuses_redirect_without_second_request(monkeypatch):
+    from github_manager import RepositorySettingsError
+    manager = GitHubManager(env_path="/nonexistent/.env")
+    manager.token = "dummy_profile_fixture"
+    connection = Mock()
+    connection.getresponse.return_value.status = 302
+    constructor = Mock(return_value=connection)
+    monkeypatch.setattr("github_manager.http.client.HTTPSConnection", constructor)
+    with pytest.raises(RepositorySettingsError):
+        manager.profile_account()
+    constructor.assert_called_once_with("api.github.com", timeout=20)
+    connection.request.assert_called_once()
+    assert connection.request.call_args.args == ("GET", "/user")
+    connection.getresponse.return_value.read.assert_not_called()
+    connection.close.assert_called_once()
+
+
+def test_repository_browser_pins_tree_and_verifies_text(monkeypatch):
+    import base64
+    from github_manager import RepositorySettingsError
+    manager=GitHubManager.__new__(GitHubManager)
+    content="<script>alert(1)</script>\nПример"
+    sha=_fixture_blob_sha(content)
+    requests=[]
+    prefix="/repos/org/sample"
+    fixtures={
+        prefix:{"id":42,"full_name":"org/sample","default_branch":"main","private":True,"visibility":"private","description":"Example","language":"Python"},
+        prefix+"/branches?per_page=50":[{"name":"main"}],
+        prefix+"/branches/main":{"name":"main","commit":{"sha":"a"*40,"commit":{"tree":{"sha":"b"*40}}}},
+        prefix+"/git/trees/"+"b"*40:{"sha":"b"*40,"truncated":False,"tree":[
+            {"path":"README.md","type":"blob","mode":"100644","sha":sha,"size":len(content.encode())},
+            {"path":"link","type":"blob","mode":"120000","sha":"d"*40,"size":3}]},
+        prefix+"/git/blobs/"+sha:{"sha":sha,"size":len(content.encode()),"encoding":"base64","content":base64.b64encode(content.encode()).decode()},
+        prefix+"/commits?per_page=50&sha="+"a"*40:[{"sha":"a"*40,"commit":{"message":"Initial","author":{"name":"Fixture"}}}],
+        prefix+"/releases?per_page=50":[{"tag_name":"v1","name":"First","draft":False,"prerelease":False}],
+        "/user/repos?per_page=50&page=1&sort=updated":[{"full_name":"org/sample","description":"Example","private":True,"url":"https://untrusted.invalid/"}],
+    }
+    def api(method,path,**kwargs):
+        assert method=="GET"
+        requests.append(path)
+        return fixtures[path]
+    monkeypatch.setattr(manager,"_profile_api",api)
+    assert manager.browse_repositories()["repos"][0]["url"]=="https://github.com/org/sample"
+    root=manager.browse_repository("org/sample")
+    assert root["head"]=="a"*40 and next(item for item in root["items"] if item["name"]=="link")["kind"]=="unsupported"
+    result=manager.browse_repository("org/sample","main","README.md")
+    assert result["text"]==content
+    assert manager.browse_repository("org/sample",view="commits")["items"][0]["title"]=="Initial"
+    assert manager.browse_repository("org/sample",view="releases")["items"][0]["tag"]=="v1"
+    with pytest.raises(RepositorySettingsError):
+        manager.browse_repository("org/sample","main","link")
+    fixtures[prefix+"/git/blobs/"+sha]["content"]=base64.b64encode(b"tampered").decode()
+    with pytest.raises(RepositorySettingsError):
+        manager.browse_repository("org/sample","main","README.md")
+    assert not any("untrusted.invalid" in path for path in requests)
+
+
+def test_selected_organization_repository_cannot_fallback_to_personal(tmp_path):
+    from github_manager import GitPushError
+    manager,user,repo=reviewed_manager()
+    source=tmp_path/"source";source.mkdir();(source/"file.txt").write_text("fixture")
+    with pytest.raises(GitPushError,match="другого владельца"):
+        manager.create_and_push_repo("project","",str(source),update_if_exists=True,repository="org/project")
+    user.get_repo.assert_not_called()
+    user.create_repo.assert_not_called()
+
+
+def test_selected_organization_repository_review_uses_exact_owner(tmp_path):
+    manager,user,repo,source,remote=reviewed_existing_fixture(tmp_path)
+    repo.full_name="org/project"
+    repo.clone_url="https://github.com/org/project.git"
+    repo.html_url="https://github.com/org/project"
+    manager.github.get_repo.return_value=repo
+    fetch=manager._remote_tip
+    def exact_fetch(work,url,ref,log,*,reviewed=False):
+        assert url=="https://github.com/org/project.git"
+        return fetch(work,"https://github.com/user/project.git",ref,log,reviewed=reviewed)
+    manager._remote_tip=exact_fetch
+    preview=manager.preview_publication("project",str(source),"main",readme_content=None,update_if_exists=True,repository="org/project")
+    assert preview["repository"]=="org/project"
+    pushes=intercept_reviewed_push(manager,remote)
+    manager.create_and_push_repo("project","",str(source),update_if_exists=True,repository="org/project",
+        review=reviewed_selection(preview,*(f["path"] for f in preview["files"]),confirm_history=True))
+    assert len(pushes)==1 and "https://github.com/org/project.git" in pushes[0]["args"]
+    user.get_repo.assert_not_called()
+    user.create_repo.assert_not_called()
+
+
+def test_managed_git_uses_explicit_account_transport_without_ambient_tokens(tmp_path,monkeypatch):
+    import base64
+    manager,user,repo=reviewed_manager()
+    manager.managed_account=True
+    monkeypatch.setenv("GITHUB_TOKEN","dummy_legacy_fixture")
+    monkeypatch.setenv("GH_TOKEN","dummy_other_fixture")
+    with patch("github_manager.subprocess.run") as runner:
+        runner.return_value=subprocess.CompletedProcess([],0,"","")
+        manager._run_git(tmp_path,["status"],Mock())
+        env=runner.call_args.kwargs["env"]
+        assert "GITHUB_TOKEN" not in env and "GH_TOKEN" not in env
+        assert env["GIT_CONFIG_GLOBAL"]==os.devnull
+        manager._run_review_git(tmp_path,["ls-remote","--","https://github.com/user/project.git"],Mock())
+        env=runner.call_args.kwargs["env"]
+        assert "GITHUB_TOKEN" not in env and "GH_TOKEN" not in env
+        assert base64.b64decode(env["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: Basic ")).decode()=="x-access-token:"+manager.token
+
+
+@pytest.mark.parametrize("status,expected", [(401, "401"), (403, "403"), (429, "429"),
+                                             (503, "временно"), (None, "api.github.com")])
+def test_account_error_explains_failure(monkeypatch, status, expected):
+    from github_manager import RepositorySettingsError
+    manager = GitHubManager(env_path="/nonexistent/.env", token="dummy_profile_fixture")
+    connection = Mock()
+    monkeypatch.setattr("github_manager.http.client.HTTPSConnection", Mock(return_value=connection))
+    if status is None:
+        connection.request.side_effect = TimeoutError("private diagnostic")
+    else:
+        connection.getresponse.return_value.status = status
+    with pytest.raises(RepositorySettingsError) as error:
+        manager.profile_account()
+    assert expected in str(error.value)
+    assert "private diagnostic" not in str(error.value)
+    connection.close.assert_called_once()
