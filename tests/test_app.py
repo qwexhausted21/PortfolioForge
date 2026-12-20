@@ -1578,7 +1578,7 @@ def test_project_templates_receipt_expired_or_directory_replaced(client, tmp_pat
 def update_selection_fixture():
     from update_checker import installer_name
     import hashlib
-    version = "v9.0.0-beta"
+    version = "v9.0.0"
     return {"version": version, "name": installer_name(version), "size": 7,
             "sha256": hashlib.sha256(b"fixture").hexdigest(), "id": 42}
 

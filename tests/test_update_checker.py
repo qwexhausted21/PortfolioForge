@@ -118,7 +118,20 @@ class FixtureResponse:
         self.closed = True
 
 
+def stable_selection():
+    return selection(version="v9.0.0", name=updater.installer_name("v9.0.0"))
+
+
+def test_stable_update_channel_rejects_prerelease(monkeypatch):
+    monkeypatch.setattr(updater, "_releases", lambda deadline: iter([release(TAG)]))
+    assert not updater.check_update()["available"]
+    with pytest.raises(updater.UpdateError):
+        updater.validate_selection(selection())
+    updater.validate_selection(stable_selection())
+
+
 def test_update_checker_verified_download_is_exact_and_no_overwrite(tmp_path, monkeypatch):
+    selected = stable_selection()
     calls = []
     @contextmanager
     def response(url, limit, **kwargs):
@@ -126,12 +139,12 @@ def test_update_checker_verified_download_is_exact_and_no_overwrite(tmp_path, mo
         yield io.BytesIO(CONTENT)
     monkeypatch.setattr(updater, "_network_file", response)
     with output_directory(tmp_path) as directory:
-        assert updater.download_update(selection(), directory) == DIGEST
-        assert (tmp_path / NAME).read_bytes() == CONTENT
+        assert updater.download_update(selected, directory) == DIGEST
+        assert (tmp_path / selected["name"]).read_bytes() == CONTENT
         with pytest.raises(FileExistsError):
-            updater.download_update(selection(), directory)
-    assert calls == [updater.DOWNLOAD + TAG + "/" + NAME]
-    assert [p.name for p in tmp_path.iterdir()] == [NAME]
+            updater.download_update(selected, directory)
+    assert calls == [updater.DOWNLOAD + selected["version"] + "/" + selected["name"]]
+    assert [p.name for p in tmp_path.iterdir()] == [selected["name"]]
 
 
 @pytest.mark.parametrize("content", [b"x" * len(CONTENT), CONTENT + b"extra", CONTENT[:-1]])
@@ -142,7 +155,7 @@ def test_update_checker_bad_hash_or_size_never_publishes(tmp_path, monkeypatch, 
     monkeypatch.setattr(updater, "_network_file", response)
     with output_directory(tmp_path) as directory:
         with pytest.raises(updater.UpdateError):
-            updater.download_update(selection(), directory)
+            updater.download_update(stable_selection(), directory)
     assert not list(tmp_path.iterdir())
 
 

@@ -39,7 +39,7 @@ func run() error {
 		return errors.New("Usage: installer [--help | --uninstall | --wheelhouse DIRECTORY]")
 	}
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
-		fmt.Println("PortfolioForge v0.9.0-beta installer")
+		fmt.Println("PortfolioForge v1.0.0 installer")
 		fmt.Println("Run without arguments to install for the current user.")
 		fmt.Println("Use --uninstall to remove this installed version, keeping user data.")
 		fmt.Println("Optional --wheelhouse DIRECTORY installs from an explicit offline wheel directory.")

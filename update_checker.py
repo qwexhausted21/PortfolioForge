@@ -16,7 +16,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-CURRENT_VERSION = "v0.9.0-beta"
+CURRENT_VERSION = "v1.0.0"
 REPOSITORY = "qwexhausted21/PortfolioForge"
 AUTHOR_URL = "https://github.com/qwexhausted21"
 API = "https://api.github.com/repos/" + REPOSITORY + "/releases"

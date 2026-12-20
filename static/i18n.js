@@ -1,6 +1,8 @@
 (() => {
   "use strict";
   const dictionary = {
+  "Инструменты": "Tools",
+  "Подписи меню": "Menu labels",
   "GitHub отклонил токен (401). Проверьте срок действия и не отозван ли токен.": "GitHub rejected the token (401). Check whether it expired or was revoked.",
   "GitHub запретил доступ (403). Проверьте ограничения аккаунта и лимит запросов.": "GitHub denied access (403). Check account restrictions and rate limits.",
   "Превышен лимит запросов GitHub (429). Повторите позже.": "GitHub rate limit exceeded (429). Try again later.",
@@ -1068,7 +1070,7 @@
       const rx=pieces.map(piece=>{
         const match=/^\{(\d+)\}$/.exec(piece);
         if(match){indices.push(Number(match[1]));return "([\\s\\S]*?)";}
-        return piece.replace(/[.*+?^$\{\}()|[\]\\]/g,"\\$&");
+        return piece.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
       }).join("");
       return {rx:new RegExp("^"+rx+"$"),target,indices};
     });

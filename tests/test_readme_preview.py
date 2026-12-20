@@ -97,7 +97,6 @@ WIZARD_STEPS = {
     "#updateExisting": "dashStepSettings", "#viewTagsBtn": "dashStepSettings",
     "#toggleReadmeEditorBtn": "dashStepNotes",
     "#preflightBtn": "dashStepScan", "#publishBtn": "dashStepScan",
-    "#profileBtn": "dashStepRepo", "#accountRefreshBtn": "dashStepRepo",
 }
 
 
@@ -107,10 +106,6 @@ def wizard_control(page, selector):
         button = page.locator("#" + step)
         if button.get_attribute("aria-current") != "step":
             button.click()
-        if selector in ("#profileBtn", "#accountRefreshBtn"):
-            overview = page.locator(".wizard-overview")
-            if overview.get_attribute("open") is None:
-                overview.locator("summary").click()
     return page.locator(selector)
 
 
@@ -1560,12 +1555,12 @@ def test_forge_dashboard_populated_overview_clears_after_failed_refresh(preview_
     page.locator(".repo-item").filter(has_text="user/project").get_by_role("button", name="Заполнить форму").click()
     page.set_viewport_size({"width":1536,"height":960})
     page.locator("#forgeNav [data-nav='dashboard']").click()
-    page.locator("#forgeNav [data-nav='settings']").click()
+    page.locator("#repositorySettings").click()
     playwright.expect(page.locator("#overviewContent")).to_be_visible()
     page.locator("#repoOverviewModal [data-close]").click()
     playwright.expect(page.locator("#dashStars")).to_have_text("8")
     page.route(f"{ORIGIN}/repos/overview?full_name=user%2Fproject", lambda route: route.fulfill(status=404,json={"error":"Fixture access lost"}))
-    page.locator("#forgeNav [data-nav='settings']").click()
+    page.locator("#repositorySettings").click()
     playwright.expect(page.locator("#overviewResult")).to_contain_text("Fixture access lost")
     page.locator("#repoOverviewModal [data-close]").click()
     playwright.expect(page.locator("#dashStars")).to_have_text("—")
@@ -1614,7 +1609,8 @@ def test_profile_readme_preview_and_explicit_save(preview_page):
             writes.append(route.request.post_data_json)
             route.fulfill(json={"ok": True, "changed": True})
     page.route(f"{ORIGIN}/profile/readme", readme)
-    wizard_control(page, "#profileBtn").click()
+    page.locator("#accountSwitchBtn").click()
+    page.locator("#profileBtn").click()
     playwright.expect(page.locator("#profileReadmeEditor")).to_have_value("# Old profile")
     playwright.expect(page.locator("#profileSaveBtn")).to_be_disabled()
     assert page.locator("#profileLink").get_attribute("href") == "https://github.com/fixture-user"
@@ -1638,7 +1634,8 @@ def test_profile_refresh_drops_stale_identity(preview_page):
     page, _ = preview_page
     playwright.expect(page.locator("#accountLogin")).to_have_text("@fixture-user")
     page.route(f"{ORIGIN}/profile", lambda route: route.fulfill(status=401, json={"error":"Fixture access lost"}))
-    wizard_control(page, "#accountRefreshBtn").click()
+    page.locator("#accountSwitchBtn").click()
+    page.locator("#accountRefreshBtn").click()
     playwright.expect(page.locator("#accountLogin")).to_have_text("Не подключён")
     playwright.expect(page.locator("#accountDetails")).to_be_hidden()
     playwright.expect(page.locator("#profileBtn")).to_be_disabled()
@@ -1658,7 +1655,8 @@ def test_profile_failed_save_preserves_unsaved_draft(preview_page):
         else:
             route.fulfill(status=409,json={"error":"Fixture conflict"})
     page.route(f"{ORIGIN}/profile/readme",readme)
-    wizard_control(page, "#profileBtn").click()
+    page.locator("#accountSwitchBtn").click()
+    page.locator("#profileBtn").click()
     playwright.expect(page.locator("#profileReadmeEditor")).to_have_value("# Old profile")
     page.locator("#profileReadmeEditor").fill("# Unsaved draft")
     page.locator("#profileConfirm").check()
@@ -1965,7 +1963,7 @@ def test_publication_wizard_pages_preserve_input_and_follow_authoritative_job(pr
     playwright.expect(panels).to_have_count(1)
     playwright.expect(panels).to_have_attribute("data-wizard-panel", "0")
     playwright.expect(page.locator("#publishBtn")).to_be_hidden()
-    assert page.locator(".wizard-overview").get_attribute("open") is None
+    playwright.expect(page.locator("#accountCard")).to_be_hidden()
     assert page.locator("#chooseRepoBtn,#updatesBtn").count() == 0
     prepare_project(page)
     page.locator("#projectName").press("Enter")
@@ -2038,14 +2036,54 @@ def test_publication_wizard_restored_terminal_result_has_no_success_controls(pre
     assert not any(url.endswith("/publish") for url in requests)
 
 
-def test_dashboard_shortcuts_and_template_selection(preview_page):
+def test_dashboard_direct_navigation_and_template_selection(preview_page):
     page, requests = preview_page
     page.locator('[data-stack="python"]').click()
     playwright.expect(page.locator("#templatesStack")).to_have_value("python")
     page.keyboard.press("Escape")
-    page.locator('[data-shortcut="dashStepScan"]').click()
+    assert page.locator("[data-shortcut], [data-copy]").count() == 0
+    page.locator("#dashStepScan").click()
     playwright.expect(page.locator("#wizardReviewHeading")).to_be_visible()
     assert not any(url.endswith("/publish") for url in requests)
+
+
+@pytest.mark.parametrize("width", [390, 900, 1366])
+def test_workspace_context_and_width(preview_page, width):
+    page, _ = preview_page
+    page.set_viewport_size({"width": width, "height": 844})
+    playwright.expect(page.locator("#repositorySettings")).to_be_hidden()
+    playwright.expect(page.locator("#repositorySummary")).to_be_hidden()
+    playwright.expect(page.locator("#wizardNextBtn")).to_be_in_viewport()
+    page.locator("#projectName").fill("a" * 100)
+    playwright.expect(page.locator("#repositorySummary")).to_be_visible()
+    playwright.expect(page.locator("#repositoryStats")).to_be_hidden()
+    for step in range(4):
+        page.locator(f'[data-wizard-step="{step}"]').click()
+        assert page.evaluate("""[...document.querySelectorAll('main, .topbar, .wizard-panel')]
+            .every(el => el.scrollWidth <= el.clientWidth + 1)""")
+    page.locator("#accountSwitchBtn").click()
+    playwright.expect(page.locator("#settingsPage #accountCard")).to_be_visible()
+    page.locator('[data-nav="dashboard"]').click()
+    playwright.expect(page.locator("#wizardReviewHeading")).to_be_visible()
+    page.locator("#journal summary").click()
+    playwright.expect(page.locator("#dashActivity")).to_be_visible()
+
+
+def test_compact_navigation_labels_and_focus(preview_page):
+    page, _ = preview_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    toggle = page.locator("#menuLabels")
+    label = page.locator("#generateChangelogBtn span")
+    playwright.expect(label).to_be_hidden()
+    toggle.click()
+    playwright.expect(label).to_be_visible()
+    page.keyboard.press("Escape")
+    playwright.expect(toggle).to_be_focused()
+    playwright.expect(label).to_be_hidden()
+    toggle.click()
+    page.locator("#appSettingsBtn").click()
+    playwright.expect(page.locator("#settingsPage")).to_be_visible()
+    playwright.expect(toggle).to_have_attribute("aria-expanded", "false")
 
 
 def test_dashboard_language_filter_and_wizard_reload(preview_page, ws_routes):

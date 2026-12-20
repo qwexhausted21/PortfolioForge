@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v0.9.0-beta"
+VERSION = "v1.0.0"
 RUNTIME = ("pywebview==6.2.1", "fastapi==0.111.0", "uvicorn==0.29.0",
            "PyGithub==2.1.1", "python-dotenv==1.0.1")
 FILES = (

@@ -2281,13 +2281,6 @@
       }
     });
   }
-  for (const shortcut of document.querySelectorAll("[data-shortcut]")) {
-    const target = $(shortcut.dataset.shortcut);
-    shortcut.addEventListener("click", () => target.click());
-    const sync = () => { shortcut.disabled = target.disabled; };
-    new MutationObserver(sync).observe(target, {attributes:true, attributeFilter:["disabled"]});
-    sync();
-  }
   $("templatesBtn").addEventListener("click", openTemplates);
   $("templatesPreviewBtn").addEventListener("click", previewTemplates);
   $("templatesSaveBtn").addEventListener("click", saveTemplates);
@@ -2683,15 +2676,17 @@
     const name = $("projectName").value.trim();
     const target = selectedRepo || (currentJob?.state==="succeeded" && startAttempt && currentJob.request_id===startAttempt.requestId && snapshotIsCurrent(startAttempt.data,startAttempt.revision) ? publishedRepoFullName : null);
     set("heroProjectName", name || translate("Публикация проекта"));
-    set("heroProjectContext", target || translate("Репозиторий не выбран"));
-    if(currentPage==="homePage") set("sectionRepo",target||name);
+    $("heroProjectContext").hidden = !target;
+    $("heroProjectContext").textContent = target || "";
+    $("repositorySummary").hidden = !folder && !target && !name;
+    $("repositoryStats").hidden = !repo;
+    $("releaseSummary").hidden = !notes;
+    filterNavigation();
     set("metaRepo",target?.split("/")[1] || name);
     set("metaOwner",target?.split("/")[0]);
     set("metaVisibility",repo?.visibility ? translate(({public:"Публичный",private:"Закрытый",internal:"Внутренний"})[repo.visibility]||"Не указана") : null);
     set("metaBranch",folder||target?$("repoBranch").value.trim():null);
     set("metaCommit",repo?.commit ? [repo.commit.sha?.slice(0,12),repo.commit.title].filter(Boolean).join(" · ") : null);
-    set("metaRelease",repo?.release?.tag);
-    set("metaTarget",notes?.version);
     $("metaStatus").dataset.state=status||"info";
     set("metaStatus",translate(status==="ok"?"Проверка пройдена":status==="warning"?"Есть предупреждения":status==="error"?"Проверка не пройдена":"Проверка не выполнена"));
     set("dashDefaultBranch", repo?.settings?.default_branch);
@@ -2707,10 +2702,6 @@
     set("dashReleaseFiles", notes?.count);
     set("dashNotesRange", notes ? (notes.base?.slice(0,12) || translate("Начало истории")) + " → " + notes.target.slice(0,12) : null);
     set("dashSelection", reviewReceipt && changes ? reviewReceipt.selected.length + translate(" из ") + changes.total : translate("Не подтверждён"));
-    for (const copy of document.querySelectorAll("[data-copy]")) {
-      const value = $(copy.dataset.copy).textContent;
-      if (copy.textContent !== value) copy.textContent = value;
-    }
     $("dashStepRepo").dataset.done = String(!!folder && !!name);
     $("dashStepSettings").dataset.done = String(!!folder && !!name && wizardStep > 1);
     $("dashStepNotes").dataset.done = String(!!notes);
@@ -2791,7 +2782,6 @@
       } else button.removeAttribute("aria-current");
     }
     $("sectionTitle").textContent = translate(pageTitles[page]);
-    $("sectionRepo").textContent = page === "homePage" ? (selectedRepo || $("projectName").value.trim()) : page === "reposPage" ? browseTarget || "" : "";
     document.querySelector("body > main.wrap").scrollTop = 0;
   }
   function showHome() { showPage("homePage"); }
@@ -2816,28 +2806,51 @@
   }
 
   const searchHidden = window.matchMedia("(max-width:740px), (max-height:560px)");
+  const menuLabels = $("menuLabels");
+  function collapseMenu() {
+    menuLabels.setAttribute("aria-expanded", "false");
+  }
+  menuLabels.addEventListener("click", () => {
+    const expanded = menuLabels.getAttribute("aria-expanded") === "true";
+    menuLabels.setAttribute("aria-expanded", String(!expanded));
+  });
+  document.addEventListener("click", event => {
+    if (!event.composedPath().includes(menuLabels)) collapseMenu();
+  });
+  document.addEventListener("focusin", event => {
+    if (!event.composedPath().includes(menuLabels.parentElement)) collapseMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && menuLabels.getAttribute("aria-expanded") === "true") {
+      collapseMenu();
+      menuLabels.focus();
+    }
+  });
+  window.matchMedia("(max-width:1090px)").addEventListener("change", collapseMenu);
   searchHidden.addEventListener("change", () => {
     if (searchHidden.matches) {
       $("forgeSearch").value = "";
-      for (const button of $("forgeNav").querySelectorAll("button")) button.hidden = false;
+      filterNavigation();
     }
   });
 
   function forgeSettings() {
-    if (!sessionSecret) return;
-    if (selectedRepo) openRepoOverview(selectedRepo);
-    else $("openLibraryBtn").click();
+    if (sessionSecret && selectedRepo) openRepoOverview(selectedRepo);
   }
 
   document.querySelector('[data-nav="dashboard"]').addEventListener("click", showHome);
-  document.querySelector('[data-nav="settings"]').addEventListener("click", forgeSettings);
+  activate("repositorySettings", forgeSettings);
   for (const button of $("forgeNav").querySelectorAll("button")) {
     button.setAttribute("aria-label", button.textContent.trim());
     button.title = button.textContent.trim();
   }
   function filterNavigation() {
-    const query = $("forgeSearch").value.trim().toLocaleLowerCase("ru-RU");
-    for (const button of $("forgeNav").querySelectorAll("button")) button.hidden = button.id !== "reviewChangesBtn" && !button.textContent.toLocaleLowerCase(uiLanguage).includes(query);
+    const query = $("forgeSearch").value.trim().toLocaleLowerCase(uiLanguage);
+    for (const button of $("forgeNav").querySelectorAll("button")) {
+      if (button.id === "reviewChangesBtn") continue;
+      button.hidden = (button.id === "repositorySettings" && !selectedRepo) ||
+        !button.textContent.toLocaleLowerCase(uiLanguage).includes(query);
+    }
   }
   $("forgeSearch").addEventListener("input", filterNavigation);
   document.addEventListener("keydown", event => {
@@ -2922,7 +2935,6 @@
     browseData = result;
     $("repoBrowseName").textContent = repo.full_name;
     $("repoBrowseDescription").textContent = repo.description || "";
-    $("sectionRepo").textContent = repo.full_name;
     $("repoBrowseVisibility").textContent = translate(({public:"Публичный",private:"Закрытый",internal:"Внутренний"})[repo.visibility] || "Не указана");
     $("repoBrowseLanguage").textContent = repo.language || "—";
     $("repoBrowseHead").textContent = result.head?.slice(0,12) || "—";
@@ -3202,7 +3214,9 @@
   }
   function initTheme() {
     let saved=null, lang=null;
-    try {saved=window.localStorage?.getItem("portfolioforge-theme");lang=window.localStorage?.getItem("portfolioforge-language");}catch{}
+    try {saved=window.localStorage?.getItem("portfolioforge-theme");lang=window.localStorage?.getItem("portfolioforge-language");}catch{
+      // Private webviews can deny storage; use system defaults.
+    }
     applyTheme(saved==="dark"||(!saved&&window.matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light");
     applyLanguage(lang==="en"?"en":"ru");
   }
@@ -3218,7 +3232,9 @@
   function savePreferences() {
     preferenceRequest++;
     const value={theme:document.documentElement.dataset.theme,language:uiLanguage};
-    try {window.localStorage?.setItem("portfolioforge-theme",value.theme);window.localStorage?.setItem("portfolioforge-language",value.language);}catch{}
+    try {window.localStorage?.setItem("portfolioforge-theme",value.theme);window.localStorage?.setItem("portfolioforge-language",value.language);}catch{
+      // Storage is optional; the application preferences remain authoritative.
+    }
     if(!accountReady||accountChanging)return;
     preferenceChain=preferenceChain.catch(()=>{}).then(async()=>{
       try { await post("/app/preferences",value);message("preferencesResult",""); }

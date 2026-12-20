@@ -33,29 +33,26 @@
         <symbol id="i-merge" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="12" cy="20" r="2"/><path d="M5 7v3a7 7 0 0 0 7 7v1m7-11v3a7 7 0 0 1-7 7"/></symbol>
     </svg>
     <aside class="forge-sidebar" aria-label="Навигация">
+        <button type="button" class="icon-button" id="menuLabels" aria-expanded="false" aria-controls="forgeNav" aria-label="Подписи меню">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
         <div class="forge-brand"><span class="forge-logo"><svg><use href="#i-code"/></svg></span><div><strong>PortfolioForge</strong><small>Публикация проектов</small></div></div>
         <nav class="forge-nav" id="forgeNav">
             <button type="button" class="forge-nav-item" data-nav="dashboard" aria-current="page"><svg><use href="#i-grid"/></svg><span>Главная</span></button>
             <button type="button" class="forge-nav-item" id="openReposBtn" data-nav="repos"><svg><use href="#i-repo"/></svg><span>Репозитории</span></button>
-            <button type="button" class="forge-nav-item" id="reviewChangesBtn"><svg><use href="#i-fork"/></svg><span>Просмотр изменений</span></button>
-            <button type="button" class="forge-nav-item" id="generateChangelogBtn"><svg><use href="#i-doc"/></svg><span>Генератор ChangeLog</span></button>
-            <button type="button" class="forge-nav-item" data-nav="settings"><svg><use href="#i-settings"/></svg><span>Настройки репозитория</span></button>
-            <button type="button" class="forge-nav-item" id="templatesBtn"><svg><use href="#i-grid"/></svg><span>Шаблоны проектов</span></button>
-            <button type="button" class="forge-nav-item" id="mergeBtn"><svg><use href="#i-merge"/></svg><span>Слияние проектов</span></button>
             <button type="button" class="forge-nav-item" id="openLibraryBtn" data-nav="library"><svg><use href="#i-stack"/></svg><span>Библиотека</span></button>
             <button type="button" class="forge-nav-item" id="appSettingsBtn" data-nav="app-settings"><svg><use href="#i-settings"/></svg><span>Настройки</span></button>
+            <span class="nav-caption">Инструменты</span>
+            <button type="button" class="forge-nav-item" id="reviewChangesBtn"><svg><use href="#i-fork"/></svg><span>Просмотр изменений</span></button>
+            <button type="button" class="forge-nav-item" id="generateChangelogBtn"><svg><use href="#i-doc"/></svg><span>Генератор ChangeLog</span></button>
+            <button type="button" class="forge-nav-item" id="repositorySettings" hidden><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg><span>Настройки репозитория</span></button>
+            <button type="button" class="forge-nav-item" id="templatesBtn"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M10 9v11"/></svg><span>Шаблоны проектов</span></button>
+            <button type="button" class="forge-nav-item" id="mergeBtn"><svg><use href="#i-merge"/></svg><span>Слияние проектов</span></button>
         </nav>
-        <div class="forge-decoration" aria-hidden="true"><svg class="waves" viewBox="0 0 230 320" preserveAspectRatio="none">
-          <path fill="#ff831b" opacity=".35" d="M0 104C96 58 54 154 148 53Q190 8 230 6V320H0Z"/>
-          <path fill="#03bcb2" opacity=".6" d="M0 185C66 154 113 203 161 139Q202 89 230 90V320H0Z"/>
-          <path fill="#008c90" d="M0 229C75 173 91 267 171 184Q209 148 230 151V320H0Z"/>
-          <path fill="#00595e" d="M0 252C58 215 107 300 230 200V320H0Z"/>
-        </svg><span class="forge-logo"><svg><use href="#i-code"/></svg></span></div>
     </aside>
     <header class="topbar">
         <div class="wrap topbar-row">
-            <div class="brand forge-section-title"><strong id="sectionTitle">Главная</strong><span class="brand-caption" id="sectionRepo"></span></div>
-            <div class="welcome"><h1>С возвращением!</h1><p>Управляйте репозиториями, создавайте релизы и публикуйте проекты.</p></div>
+            <span id="sectionTitle" class="visually-hidden" role="status">Главная</span>
             <div class="forge-search"><kbd>Ctrl + K</kbd><label for="forgeSearch" class="visually-hidden">Поиск инструментов</label><input id="forgeSearch" type="search" placeholder="Поиск инструментов…" autocomplete="off"></div>
             <div class="connection" id="tokenStatus" role="status"><span class="status-dot" aria-hidden="true"></span><span id="tokenStatusText">Проверяем подключение…</span></div>
             <nav aria-label="Аккаунт GitHub">
@@ -68,12 +65,7 @@
         <p id="desktopSessionNotice" class="hint" role="status">Доступ к API предоставляется только в окне приложения PortfolioForge.</p>
         <div id="homePage" class="forge-page">
         <section class="forge-hero" aria-label="Этапы публикации">
-            <div class="forge-hero-row"><span class="forge-card-icon"><svg><use href="#i-repo"/></svg></span><div class="forge-hero-title"><h2 id="heroProjectName">Публикация проекта</h2><p id="heroProjectContext">Репозиторий не выбран</p></div>
-                <div class="forge-hero-actions" data-wizard-panel="0">
-                    <button type="button" class="button secondary" data-shortcut="openReposBtn"><svg aria-hidden="true"><use href="#i-repo"/></svg><span>Репозитории</span></button>
-                    <button type="button" class="button " data-shortcut="dashStepSettings"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>Параметры</span></button>
-                    <button type="button" class="button primary" data-shortcut="dashStepScan"><svg aria-hidden="true"><use href="#i-up"/></svg><span>К проверке</span></button>
-                </div>
+            <div class="forge-hero-title"><h1 id="heroProjectName">Публикация проекта</h1><p id="heroProjectContext" hidden></p>
             </div>
             <div class="forge-steps" aria-label="Этапы публикации">
                 <button type="button" id="dashStepRepo" data-wizard-step="0" aria-current="step">1. Проект</button>
@@ -138,12 +130,14 @@
                     <div><strong>README.md</strong><p id="readmeState">Сгенерируем из данных проекта</p></div>
                     <button type="button" class="button" id="toggleReadmeEditorBtn">Редактировать</button>
                 </div>
-              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-doc"/></svg></span><div><h2>ChangeLog</h2><p>Локальный черновик выпуска</p></div></header><pre class="forge-notes" id="dashNotes">Черновик ещё не сформирован.</pre></section>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-doc"/></svg></span><div><h2>ChangeLog</h2><p>Локальный черновик выпуска</p></div></header><pre class="forge-notes" id="dashNotes">Черновик ещё не сформирован.</pre>
+<div id="releaseSummary" hidden><div class="forge-release" id="dashReleaseTarget">Версия не задана</div><dl class="forge-list"><dt>Коммитов в черновике</dt><dd id="dashReleaseFiles">—</dd><dt>Диапазон черновика</dt><dd id="dashNotesRange">—</dd></dl><p class="forge-callout">Публикация проекта и создание релиза — отдельные подтверждаемые операции.</p></div></section>
+
                     <p class="hint">ChangeLog можно подготовить в генераторе из бокового меню.</p>
                 </section>
                 <section class="dispatch wizard-panel" data-wizard-panel="3" aria-labelledby="wizardReviewHeading" hidden>
                     <h2 id="wizardReviewHeading" tabindex="-1">Проверка перед публикацией</h2>
-              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-fork"/></svg></span><div><h2>Изменения перед публикацией</h2><p id="dashReviewState">Снимок ещё не проверен</p></div><button type="button" id="preflightBtn" class="button secondary" aria-controls="preflightResult" aria-describedby="preflightHint">Проверить проект</button></header><dl class="forge-list"><dt>Всего файлов</dt><dd id="dashFileCount">—</dd><dt>Добавлено</dt><dd class="positive" id="dashAdded">—</dd><dt>Изменено</dt><dd id="dashModified">—</dd><dt>Удалено</dt><dd class="negative" id="dashDeleted">—</dd></dl></section>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-fork"/></svg></span><div><h2>Изменения перед публикацией</h2><p id="dashReviewState">Снимок ещё не проверен</p></div><button type="button" id="preflightBtn" class="button secondary" aria-controls="preflightResult" aria-describedby="preflightHint">Проверить проект</button></header><dl class="forge-list"><dt>Всего файлов</dt><dd id="dashFileCount">—</dd><dt>Добавлено</dt><dd class="positive" id="dashAdded">—</dd><dt>Изменено</dt><dd id="dashModified">—</dd><dt>Удалено</dt><dd class="negative" id="dashDeleted">—</dd><dt>Выбор файлов публикации</dt><dd id="dashSelection">Не подтверждён</dd></dl></section>
                 <div class="verification-panel">
                     <details class="check-help"><summary>Что проверяет Preflight?</summary><p id="preflightHint" class="hint">Проверяем содержимое и историю Git без изменения файлов. Возможные секреты и файлы больше 100 МиБ блокируют публикацию; от 50 МиБ и артефакты сборки вызывают предупреждения. Неотслеживаемые файлы из .gitignore пропускаются, отслеживаемые — проверяются. Поиск секретов не заменяет ручную проверку.</p></details>
                 <div id="preflightResult" class="preflight-result" role="status" aria-live="polite" aria-atomic="true" tabindex="0"></div>
@@ -175,53 +169,30 @@
                     <button type="submit" id="publishBtn" class="button primary" hidden><svg><use href="#i-up"/></svg><span>Опубликовать на GitHub</span><svg id="publishSpinner" class="spinner" hidden viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round"/></svg></button>
                 </div>
             </form>
-            <div class="forge-dashboard" data-wizard-panel="0">
-              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-stack"/></svg></span><div><h2>Обзор репозитория</h2><p>Подтверждённые данные GitHub</p></div></header><div class="forge-stat-grid"><div><svg aria-hidden="true"><use href="#i-fork"/></svg><small>Основная ветка</small><strong id="dashDefaultBranch">—</strong></div><div><svg aria-hidden="true"><use href="#i-doc"/></svg><small>Последний релиз</small><strong id="dashLatestRelease">—</strong></div><div><svg aria-hidden="true"><use href="#i-info"/></svg><small>Issues</small><strong id="dashIssues">—</strong></div><div><svg aria-hidden="true"><use href="#i-user"/></svg><small>Звёзды</small><strong id="dashStars">—</strong></div><div><svg aria-hidden="true"><use href="#i-merge"/></svg><small>Форки</small><strong id="dashForks">—</strong></div><div><svg aria-hidden="true"><use href="#i-stack"/></svg><small>Размер, КиБ</small><strong id="dashSize">—</strong></div></div></section>
-                <section class="forge-card">
-                  <header><span class="forge-card-icon"><svg aria-hidden="true"><use href="#i-fork"/></svg></span><h2>Изменения перед публикацией</h2><button type="button" class="button secondary" data-shortcut="reviewChangesBtn"><svg aria-hidden="true"><use href="#i-refresh"/></svg><span>Просмотр изменений</span></button></header>
-                  <dl class="forge-list"><dt>Всего файлов</dt><dd data-copy="dashFileCount">—</dd><dt>Добавлено</dt><dd data-copy="dashAdded">—</dd><dt>Изменено</dt><dd data-copy="dashModified">—</dd><dt>Удалено</dt><dd data-copy="dashDeleted">—</dd></dl>
-                </section>
-                <section class="forge-card">
-                  <header><span class="forge-card-icon"><svg aria-hidden="true"><use href="#i-doc"/></svg></span><h2>ChangeLog</h2><button type="button" class="button secondary" data-shortcut="generateChangelogBtn"><svg aria-hidden="true"><use href="#i-doc"/></svg><span>Генератор ChangeLog</span></button></header>
-                  <pre class="forge-notes" data-copy="dashNotes"></pre>
-                </section>
-                <section class="forge-card">
-                  <header><span class="forge-card-icon"><svg aria-hidden="true"><use href="#i-grid"/></svg></span><h2>Шаблоны проектов</h2></header>
-                  <div class="stack-picker"><button type="button" data-stack="universal"><svg aria-hidden="true"><use href="#i-grid"/></svg><strong>Universal</strong></button><button type="button" data-stack="python"><svg aria-hidden="true"><use href="#i-terminal"/></svg><strong>Python</strong></button><button type="button" data-stack="javascript"><svg aria-hidden="true"><use href="#i-code"/></svg><strong>JS / TS</strong></button><button type="button" data-stack="rust"><svg aria-hidden="true"><use href="#i-settings"/></svg><strong>Rust</strong></button></div>
-                </section>
-              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-terminal"/></svg></span><div><h2>Недавняя активность</h2><p>Текущий сеанс</p></div></header><ol class="forge-activity" id="dashActivity"><li>Операций пока нет.</li></ol></section>
-                <details class="forge-card wizard-overview">
-                    <summary>Сведения о проекте и аккаунте</summary>
-            <section class="forge-card" id="accountCard" aria-label="Аккаунт GitHub">
-                <header><span class="forge-card-icon teal" aria-hidden="true"><svg><use href="#i-user"/></svg></span><div><h2 id="accountName">Аккаунт GitHub</h2><p id="accountLogin">Не подключён</p></div></header>
-                <p id="accountResult" class="message" role="status" hidden></p>
-                <p id="accountBio" class="hint" hidden></p>
-                <dl class="forge-list" id="accountDetails" hidden></dl>
-                <button type="button" id="profileBtn" class="button secondary" disabled>Мой профиль и README</button>
-                <button type="button" id="accountRefreshBtn" class="button">Обновить аккаунт</button>
-            </section>
-                </details>
-            </div>
-        </div>
-        <aside class="forge-right" data-wizard-panel="0" aria-label="Аккаунт и сводка">
+            <div class="project-extras" data-wizard-panel="0">
+              <div class="template-row"><strong>Шаблоны проектов</strong>
+                  <div class="stack-picker"><button type="button" data-stack="universal"><strong>Universal</strong></button><button type="button" data-stack="python"><strong>Python</strong></button><button type="button" data-stack="javascript"><strong>JS / TS</strong></button><button type="button" data-stack="rust"><strong>Rust</strong></button></div>
+              </div>
+              <div id="repositorySummary" hidden>
             <section class="forge-card" id="projectMetadata"><header><span class="forge-card-icon teal"><svg><use href="#i-stack"/></svg></span><div><h2>Метаданные проекта</h2><p>Текущий контекст репозитория</p></div></header>
-              <dl class="forge-list"><dt>Репозиторий</dt><dd id="metaRepo">—</dd><dt>Владелец</dt><dd id="metaOwner">—</dd><dt>Видимость</dt><dd id="metaVisibility">—</dd><dt>Целевая ветка</dt><dd id="metaBranch">—</dd><dt>Последний коммит</dt><dd id="metaCommit">—</dd><dt>Последний релиз</dt><dd id="metaRelease">—</dd><dt>Целевой релиз</dt><dd id="metaTarget">—</dd></dl>
+              <dl class="forge-list"><dt>Репозиторий</dt><dd id="metaRepo">—</dd><dt>Владелец</dt><dd id="metaOwner">—</dd><dt>Видимость</dt><dd id="metaVisibility">—</dd><dt>Целевая ветка</dt><dd id="metaBranch">—</dd><dt>Последний коммит</dt><dd id="metaCommit">—</dd></dl>
               <p class="forge-status" id="metaStatus" role="status">Проверка не выполнена</p>
             </section>
-            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-up"/></svg></span><div><h2>Сводка релиза</h2><p>Локальный черновик, не опубликованный релиз</p></div></header><div class="forge-release" id="dashReleaseTarget">Версия не задана</div><dl class="forge-list"><dt>Коммитов в черновике</dt><dd id="dashReleaseFiles">—</dd><dt>Диапазон черновика</dt><dd id="dashNotesRange">—</dd><dt>Выбор файлов публикации</dt><dd id="dashSelection">Не подтверждён</dd></dl><p class="forge-callout">Публикация проекта и создание релиза — отдельные подтверждаемые операции.</p></section>
-        </aside>
-
+              <section class="forge-card" id="repositoryStats" hidden><header><span class="forge-card-icon"><svg><use href="#i-stack"/></svg></span><div><h2>Обзор репозитория</h2><p>Подтверждённые данные GitHub</p></div></header><div class="forge-stat-grid"><div><svg aria-hidden="true"><use href="#i-fork"/></svg><small>Основная ветка</small><strong id="dashDefaultBranch">—</strong></div><div><svg aria-hidden="true"><use href="#i-doc"/></svg><small>Последний релиз</small><strong id="dashLatestRelease">—</strong></div><div><svg aria-hidden="true"><use href="#i-info"/></svg><small>Issues</small><strong id="dashIssues">—</strong></div><div><svg aria-hidden="true"><use href="#i-user"/></svg><small>Звёзды</small><strong id="dashStars">—</strong></div><div><svg aria-hidden="true"><use href="#i-merge"/></svg><small>Форки</small><strong id="dashForks">—</strong></div><div><svg aria-hidden="true"><use href="#i-stack"/></svg><small>Размер, КиБ</small><strong id="dashSize">—</strong></div></div></section>
+              </div>
+            </div>
+        </div>
         <details class="journal" id="journal">
             <summary><svg><use href="#i-terminal"/></svg><strong>Журнал операций</strong><span id="wsStatus"><span class="status-dot" aria-hidden="true"></span><span>Подключаемся…</span></span></summary>
+              <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-terminal"/></svg></span><div><h2>Недавняя активность</h2><p>Текущий сеанс</p></div></header><ol class="forge-activity" id="dashActivity"><li>Операций пока нет.</li></ol></section>
             <div class="journal-content"><button type="button" class="button" id="clearLogsBtn">Очистить журнал</button><div id="logsContainer" role="log" aria-label="Сообщения журнала"></div></div>
         </details>
-        <footer>PortfolioForge v0.9.0-beta <span>Локальная публикация через Git</span></footer>
+        <footer>PortfolioForge v1.0.0 <span>Локальная публикация через Git</span></footer>
         </div>
         <section id="settingsPage" class="forge-page" aria-labelledby="settingsPageTitle" hidden>
           <div class="intro"><div><h1 id="settingsPageTitle">Настройки</h1><p>Оформление, язык и аккаунты GitHub.</p></div></div>
           <div class="settings-grid">
             <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-sun"/></svg></span><div><h2>Внешний вид</h2><p>Выберите оформление приложения.</p></div></header>
-              <div class="theme-sample"><span class="theme-sample-side"></span><span class="theme-sample-body"><i></i><i></i><i></i></span></div>
               <button type="button" class="button secondary" id="toggleThemeBtn" aria-label="Переключить тему"><svg><use href="#i-moon"/></svg><span id="themeLabel">Светлая тема</span></button>
             </section>
             <section class="forge-card"><header><span class="forge-card-icon teal"><svg><use href="#i-doc"/></svg></span><div><h2>Язык</h2><p>Язык интерфейса приложения.</p></div></header>
@@ -232,7 +203,15 @@
               <div id="accountList" class="account-list"></div><p id="accountListResult" class="message" role="status" hidden></p>
               <button type="button" class="button primary" id="openTokenModalBtn"><svg><use href="#i-key"/></svg>Добавить аккаунт</button>
             </section>
-            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-refresh"/></svg></span><div><h2>Обновления</h2><p id="settingsCurrentVersion">PortfolioForge v0.9.0-beta</p></div></header>
+            <section class="forge-card settings-wide" id="accountCard" aria-label="Аккаунт GitHub">
+                <header><span class="forge-card-icon teal" aria-hidden="true"><svg><use href="#i-user"/></svg></span><div><h2 id="accountName">Аккаунт GitHub</h2><p id="accountLogin">Не подключён</p></div></header>
+                <p id="accountResult" class="message" role="status" hidden></p>
+                <p id="accountBio" class="hint" hidden></p>
+                <dl class="forge-list" id="accountDetails" hidden></dl>
+                <button type="button" id="profileBtn" class="button secondary" disabled>Мой профиль и README</button>
+                <button type="button" id="accountRefreshBtn" class="button">Обновить аккаунт</button>
+            </section>
+            <section class="forge-card"><header><span class="forge-card-icon"><svg><use href="#i-refresh"/></svg></span><div><h2>Обновления</h2><p id="settingsCurrentVersion">PortfolioForge v1.0.0</p></div></header>
               <button type="button" class="button secondary" id="settingsUpdateBtn">Проверить обновления</button>
             </section>
             <section class="forge-card" id="aboutAuthorSection"><header><span class="forge-card-icon"><svg><use href="#i-info"/></svg></span><div><h2>Об авторе</h2></div></header>

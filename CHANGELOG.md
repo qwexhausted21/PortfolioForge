@@ -1,6 +1,6 @@
 # ChangeLog / История изменений
 
-## v0.9.0-beta — Release Notes / Заметки к выпуску
+## v1.0.0 — Release Notes / Заметки к выпуску
 
 ### 🇷🇺 Русский
 
@@ -10,7 +10,9 @@
 - Сохранение языка и темы между запусками.
 - Добавление, переключение и удаление аккаунтов GitHub; отдельная библиотека и последняя папка каждого аккаунта.
 - Встроенный просмотр репозиториев, веток, текстовых файлов, коммитов и релизов.
-- Пошаговый мастер публикации с шестью экранами: проект, параметры, оформление, проверка, ход публикации и результат. Сведения об аккаунте, метаданные и журнал доступны в сворачиваемых разделах.
+- Мастер публикации с прямым переходом между этапами подготовки. Метаданные проекта, черновик релиза и выбор файлов показываются на соответствующих этапах.
+- В боковом меню страницы отделены от инструментов. В узком окне можно раскрыть подписи значков. Профиль и его README доступны в настройках, недавние события — в журнале.
+- Стабильная версия предлагает обновления только до более новых стабильных выпусков.
 - Библиотека в единой дизайн-системе с поиском и переходом к встроенному просмотру.
 
 #### 🐛 Исправления багов
@@ -42,7 +44,9 @@
 - Language and appearance preferences persist between launches.
 - Add, switch, and remove GitHub accounts, with a separate saved library and last folder for each account.
 - Built-in repository browser for branches, text files, commits, and releases.
-- A six-screen publication wizard: project, settings, documentation, review, progress, and result. Account details, metadata, and logs are available in collapsible sections.
+- Jump directly between preparation steps in the publication wizard. Project metadata, release drafts and file selection details appear at the relevant step.
+- The sidebar groups pages and tools separately. Expand icon labels in narrow windows. Find your profile and its README in Settings and recent activity in the operation log.
+- Stable installations only offer newer stable releases as updates.
 - Unified library design with search and in-app repository browsing.
 
 #### 🐛 Bug Fixes
